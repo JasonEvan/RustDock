@@ -1,0 +1,88 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "rustdock-cli-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create test directory: {err}"),
+            }
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_rustdock"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn assert_success(output: &Output) {
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn assert_error(output: &Output) {
+    assert!(!output.status.success());
+    assert!(!output.stderr.is_empty());
+}
+
+#[test]
+fn help_and_version() {
+    let dir = TestDir::new();
+    let help = dir.run(&["--help"]);
+    assert_success(&help);
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("init") && text.contains("config validate"));
+    let version = dir.run(&["--version"]);
+    assert_success(&version);
+    assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn init_creates_valid_file_without_overwriting() {
+    let dir = TestDir::new();
+    assert_success(&dir.run(&["init"]));
+    let path = dir.0.join("rustdock.yaml");
+    let template = fs::read_to_string(&path).unwrap();
+    for section in ["resources", "deploy", "route", "watch", "vault", "stress", "logs"] {
+        assert!(template.contains(&format!("# {section}:")));
+    }
+    assert_success(&dir.run(&["config", "validate"]));
+    fs::write(&path, "konten pengguna\n").unwrap();
+    assert_error(&dir.run(&["init"]));
+    assert_eq!(fs::read_to_string(path).unwrap(), "konten pengguna\n");
+}
+
+#[test]
+fn validate_custom_file_and_report_errors() {
+    let dir = TestDir::new();
+    assert_error(&dir.run(&["config", "validate"]));
+    fs::write(dir.0.join("custom.yaml"), "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n").unwrap();
+    assert_success(&dir.run(&["config", "validate", "--file", "custom.yaml"]));
+    fs::write(dir.0.join("custom.yaml"), "version: 1\napp: [\n").unwrap();
+    assert_error(&dir.run(&["config", "validate", "--file", "custom.yaml"]));
+    assert_error(&dir.run(&["config", "validate", "--file"]));
+    assert_error(&dir.run(&["deploy"]));
+    assert_error(&dir.run(&["daemon", "start"]));
+}
