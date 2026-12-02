@@ -11,6 +11,8 @@ Penggunaan: rustdock <COMMAND>
 Commands:
   init             Membuat rustdock.yaml tanpa menimpa file yang ada
   config validate  Memvalidasi konfigurasi [--file PATH]
+  daemon start     Menjalankan daemon di foreground [--runtime-dir PATH]
+  daemon status    Memeriksa daemon [--runtime-dir PATH]
 
 Opsi:
   -h, --help       Menampilkan bantuan
@@ -92,7 +94,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             validate_file(Path::new(path))?;
         }
+        [daemon, action] if daemon == "daemon" && (action == "start" || action == "status") => {
+            daemon_command(action, None)?;
+        }
+        [daemon, action, option, path]
+            if daemon == "daemon" && (action == "start" || action == "status") && option == "--runtime-dir" =>
+        {
+            daemon_command(action, Some(Path::new(path)))?;
+        }
         _ => return Err("Perintah atau argumen tidak dikenal. Gunakan rustdock --help.".into()),
+    }
+    Ok(())
+}
+
+fn daemon_command(action: &OsString, runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    if action == "start" {
+        rustdock_daemon::start(runtime_dir)?;
+    } else {
+        rustdock_daemon::status(runtime_dir)?;
+        println!("Daemon aktif.");
     }
     Ok(())
 }

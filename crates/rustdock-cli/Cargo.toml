@@ -9,3 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustdock-config = { path = "../rustdock-config" }
+rustdock-daemon = { path = "../rustdock-daemon" }
+
+[dev-dependencies]
+libc = "0.2"

@@ -53,7 +53,7 @@ fn help_and_version() {
     let help = dir.run(&["--help"]);
     assert_success(&help);
     let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("init") && text.contains("config validate"));
+    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon status") && text.contains("--runtime-dir"));
     let version = dir.run(&["--version"]);
     assert_success(&version);
     assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
@@ -84,5 +84,7 @@ fn validate_custom_file_and_report_errors() {
     assert_error(&dir.run(&["config", "validate", "--file", "custom.yaml"]));
     assert_error(&dir.run(&["config", "validate", "--file"]));
     assert_error(&dir.run(&["deploy"]));
-    assert_error(&dir.run(&["daemon", "start"]));
+    assert_error(&dir.run(&["daemon", "start", "--runtime-dir"]));
+    assert_error(&dir.run(&["daemon", "status", "--runtime-dir"]));
+    assert_error(&dir.run(&["daemon", "unknown"]));
 }
