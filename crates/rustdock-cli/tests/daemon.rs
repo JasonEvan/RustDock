@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -188,4 +189,103 @@ fn unresponsive_server_times_out() {
     drop(release);
     assert!(server.join().unwrap(), "status never connected to the server");
     assert!(elapsed >= Duration::from_secs(1), "status did not wait for a response");
+}
+
+fn mock_request(runtime: &Path, args: &[&str], response: &str) -> (std::process::Output, serde_json::Value) {
+    let listener = UnixListener::bind(runtime.join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let response = response.to_owned();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + WAIT;
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "CLI did not connect");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        };
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut request = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+        stream.write_all(response.as_bytes()).unwrap();
+        serde_json::from_str(&request).unwrap()
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_rustdock"))
+        .current_dir(runtime)
+        .args(args)
+        .output()
+        .unwrap();
+    let request = server.join().unwrap();
+    fs::remove_file(runtime.join("daemon.sock")).unwrap();
+    (output, request)
+}
+
+#[test]
+fn deployment_commands_send_raw_yaml_and_print_daemon_results() {
+    let dir = TestDir::new();
+    let runtime = dir.0.to_str().unwrap();
+    let yaml = "# retained comment\nversion: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n";
+    fs::write(dir.0.join("custom.yaml"), yaml).unwrap();
+    fs::write(dir.0.join("rustdock.yaml"), yaml).unwrap();
+    for args in [
+        vec!["deploy", "--file", "custom.yaml", "--runtime-dir", runtime],
+        vec!["deploy", "--runtime-dir", runtime, "--file", "custom.yaml"],
+        vec!["deploy", "--runtime-dir", runtime],
+    ] {
+        let (output, request) = mock_request(&dir.0, &args, "{\"version\":1,\"result\":{\"Ok\":\"deployed\"}}\n");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "deployed");
+        assert_eq!(request["version"], 1);
+        assert_eq!(request["operation"]["type"], "deploy");
+        assert_eq!(request["operation"]["yaml"], yaml);
+    }
+    let (output, request) = mock_request(&dir.0, &["ps", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Ok\":\"app running\"}}\n");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "app running");
+    assert_eq!(request["operation"]["type"], "list");
+
+    let (output, _) = mock_request(&dir.0, &["ps", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Err\":\"docker failed\"}}\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("docker failed"));
+}
+
+#[test]
+fn deploy_rejects_invalid_and_unsupported_yaml_before_contacting_daemon() {
+    let dir = TestDir::new();
+    let runtime = dir.0.to_str().unwrap();
+    let listener = UnixListener::bind(dir.0.join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for yaml in [
+        "version: 1\napp: [\n",
+        "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\ndeploy:\n  strategy: blue-green\n",
+    ] {
+        fs::write(dir.0.join("rustdock.yaml"), yaml).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rustdock"))
+            .current_dir(&dir.0)
+            .args(["deploy", "--runtime-dir", runtime])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
+fn deployment_commands_report_unavailable_daemon() {
+    let dir = TestDir::new();
+    let runtime = dir.0.to_str().unwrap();
+    fs::write(dir.0.join("rustdock.yaml"), "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n").unwrap();
+    for command in ["deploy", "ps"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rustdock"))
+            .current_dir(&dir.0)
+            .args([command, "--runtime-dir", runtime])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!output.stderr.is_empty());
+    }
 }

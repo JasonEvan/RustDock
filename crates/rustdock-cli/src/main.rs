@@ -13,6 +13,8 @@ Commands:
   config validate  Memvalidasi konfigurasi [--file PATH]
   daemon start     Menjalankan daemon di foreground [--runtime-dir PATH]
   daemon status    Memeriksa daemon [--runtime-dir PATH]
+  deploy           Deploy aplikasi [--file PATH] [--runtime-dir PATH]
+  ps               Menampilkan deployment [--runtime-dir PATH]
 
 Opsi:
   -h, --help       Menampilkan bantuan
@@ -35,6 +37,7 @@ app:
 #   memory: 512mb
 #   cpu: 0.5
 
+# Fitur berikut belum dijalankan oleh deployment dan tidak didukung.
 # Strategi deployment dan cara rollback saat deployment gagal.
 # deploy:
 #   strategy: blue-green
@@ -102,9 +105,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             daemon_command(action, Some(Path::new(path)))?;
         }
+        [command, options @ ..] if command == "deploy" => {
+            let (file, runtime_dir) = deployment_options(options, true)?;
+            let path = file.unwrap_or_else(|| Path::new("rustdock.yaml"));
+            let yaml = std::fs::read_to_string(path)
+                .map_err(|err| format!("Tidak dapat membaca {}: {err}", path.display()))?;
+            rustdock_config::deployment_from_str(&yaml)?;
+            print_result(&rustdock_daemon::deploy(runtime_dir, &yaml)?);
+        }
+        [command, options @ ..] if command == "ps" => {
+            let (_, runtime_dir) = deployment_options(options, false)?;
+            print_result(&rustdock_daemon::list(runtime_dir)?);
+        }
         _ => return Err("Perintah atau argumen tidak dikenal. Gunakan rustdock --help.".into()),
     }
     Ok(())
+}
+
+fn deployment_options(
+    options: &[OsString],
+    allow_file: bool,
+) -> Result<(Option<&Path>, Option<&Path>), Box<dyn std::error::Error>> {
+    let mut file = None;
+    let mut runtime_dir = None;
+    let mut args = options.iter();
+    while let Some(option) = args.next() {
+        let target = if option == "--file" && allow_file {
+            &mut file
+        } else if option == "--runtime-dir" {
+            &mut runtime_dir
+        } else {
+            return Err(format!("Opsi tidak dikenal: {}", option.to_string_lossy()).into());
+        };
+        if target.is_some() {
+            return Err(format!("Opsi diberikan lebih dari sekali: {}", option.to_string_lossy()).into());
+        }
+        let value = args.next().ok_or_else(|| format!("Opsi {} memerlukan PATH", option.to_string_lossy()))?;
+        if value.to_string_lossy().starts_with("--") {
+            return Err(format!("Opsi {} memerlukan PATH", option.to_string_lossy()).into());
+        }
+        *target = Some(Path::new(value));
+    }
+    Ok((file, runtime_dir))
+}
+
+fn print_result(result: &str) {
+    print!("{result}");
+    if !result.is_empty() && !result.ends_with('\n') {
+        println!();
+    }
 }
 
 fn daemon_command(action: &OsString, runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {

@@ -53,7 +53,7 @@ fn help_and_version() {
     let help = dir.run(&["--help"]);
     assert_success(&help);
     let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon status") && text.contains("--runtime-dir"));
+    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon status") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir"));
     let version = dir.run(&["--version"]);
     assert_success(&version);
     assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
@@ -72,6 +72,7 @@ fn init_creates_valid_file_without_overwriting() {
     fs::write(&path, "konten pengguna\n").unwrap();
     assert_error(&dir.run(&["init"]));
     assert_eq!(fs::read_to_string(path).unwrap(), "konten pengguna\n");
+    assert!(template.contains("belum dijalankan"));
 }
 
 #[test]
@@ -87,4 +88,23 @@ fn validate_custom_file_and_report_errors() {
     assert_error(&dir.run(&["daemon", "start", "--runtime-dir"]));
     assert_error(&dir.run(&["daemon", "status", "--runtime-dir"]));
     assert_error(&dir.run(&["daemon", "unknown"]));
+}
+
+#[test]
+fn deploy_and_ps_reject_invalid_arguments_and_missing_files() {
+    let dir = TestDir::new();
+    for args in [
+        &["deploy", "--file"][..],
+        &["deploy", "--runtime-dir"][..],
+        &["deploy", "--file", "--runtime-dir", "runtime"][..],
+        &["deploy", "--file", "one", "--file", "two"][..],
+        &["deploy", "--runtime-dir", "one", "--runtime-dir", "two"][..],
+        &["deploy", "--unknown"][..],
+        &["ps", "--file", "config.yaml"][..],
+        &["ps", "--runtime-dir"][..],
+        &["ps", "unexpected"][..],
+        &["deploy", "--file", "missing.yaml"][..],
+    ] {
+        assert_error(&dir.run(args));
+    }
 }

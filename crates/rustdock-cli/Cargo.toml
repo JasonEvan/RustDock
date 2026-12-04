@@ -13,3 +13,4 @@ rustdock-daemon = { path = "../rustdock-daemon" }
 
 [dev-dependencies]
 libc = "0.2"
+serde_json = "1"

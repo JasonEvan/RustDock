@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt, fs, path::Path};
 
 #[derive(Debug)]
@@ -52,6 +52,88 @@ struct Stress { max_latency: Option<String>, max_error_rate: Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Logs { retention: Option<String> }
+
+/// The supported deployment settings, with memory expressed as decimal bytes.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Deployment {
+    pub name: String,
+    pub image: String,
+    pub port: u16,
+    pub memory: Option<String>,
+    pub cpu: Option<f64>,
+}
+
+// Convert a decimal quantity exactly, rejecting fractional bytes and overflow.
+fn memory_bytes(value: &str) -> Result<String, ConfigError> {
+    let error = || invalid("resources.memory", "must be a positive whole number of bytes within Docker's signed 64-bit limit");
+    let split = value.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let multiplier: u64 = match unit {
+        "b" => 1, "kb" => 1_000, "mb" => 1_000_000, "gb" => 1_000_000_000, "tb" => 1_000_000_000_000,
+        "kib" => 1 << 10, "mib" => 1 << 20, "gib" => 1 << 30, "tib" => 1 << 40,
+        _ => return Err(error()),
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if (whole.is_empty() && fraction.is_empty()) || !whole.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(error());
+    }
+    let mut bytes = 0u64;
+    for digit in whole.bytes() {
+        bytes = bytes.checked_mul(10).and_then(|n| n.checked_add(u64::from(digit - b'0'))).ok_or_else(error)?;
+    }
+    bytes = bytes.checked_mul(multiplier).ok_or_else(error)?;
+    // Long multiplication of the fractional digits. The carry is the whole-byte
+    // contribution; any nonzero output digit represents a fractional byte.
+    let mut carry = 0u64;
+    for digit in fraction.bytes().rev() {
+        let product = u64::from(digit - b'0') * multiplier + carry;
+        if product % 10 != 0 { return Err(error()); }
+        carry = product / 10;
+    }
+    bytes = bytes.checked_add(carry).ok_or_else(error)?;
+    if bytes == 0 || bytes > i64::MAX as u64 { return Err(error()); }
+    Ok(bytes.to_string())
+}
+
+/// Parse and validate a configuration for the currently supported deployment.
+pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
+    let value: serde_yaml::Value = serde_yaml::from_str(text)?;
+    if let Some(root) = value.as_mapping() {
+        for section in ["route", "watch", "vault", "stress", "logs"] {
+            if root.contains_key(&serde_yaml::Value::String(section.into())) {
+                return Err(Box::new(invalid(section, "is not supported for deployment")));
+            }
+        }
+        if let Some(deploy) = root.get(&serde_yaml::Value::String("deploy".into())).and_then(serde_yaml::Value::as_mapping) {
+            for field in ["strategy", "rollback"] {
+                if deploy.contains_key(&serde_yaml::Value::String(field.into())) {
+                    return Err(Box::new(invalid(&format!("deploy.{field}"), "is not supported for deployment")));
+                }
+            }
+        }
+    }
+    let config: Config = serde_yaml::from_value(value)?;
+    config.validate()?;
+    let name = &config.app.name;
+    if !name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+        return Err(Box::new(invalid("app.name", "must match Docker's [a-zA-Z0-9][a-zA-Z0-9_.-]* name format")));
+    }
+    if config.app.image.trim() != config.app.image || config.app.image.starts_with('-') {
+        return Err(Box::new(invalid("app.image", "must not have surrounding whitespace or start with '-'")));
+    }
+    let (memory, cpu) = match config.resources {
+        Some(resources) => (resources.memory.as_deref().map(memory_bytes).transpose()?, resources.cpu),
+        None => (None, None),
+    };
+    if let Some(cpu) = cpu {
+        let nano_cpus = cpu * 1_000_000_000.0;
+        if nano_cpus < 1.0 || nano_cpus >= 9_223_372_036_854_775_808.0 {
+            return Err(Box::new(invalid("resources.cpu", "must be representable as a positive signed 64-bit number of nano CPUs")));
+        }
+    }
+    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu })
+}
 
 fn invalid(field: &str, expected: &str) -> ConfigError {
     ConfigError(format!("{field}: {expected}"))
@@ -159,6 +241,52 @@ pub fn validate_file(path: &Path) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     const MINIMAL: &str = "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n";
+    #[test]
+    fn deployment_rejects_unsupported_sections_even_when_empty_or_null() {
+        for section in ["route", "watch", "vault", "stress", "logs"] {
+            for value in ["{}", "null"] {
+                assert!(deployment_from_str(&format!("{MINIMAL}{section}: {value}\n")).is_err(), "{section}: {value}");
+            }
+        }
+        for field in ["strategy", "rollback"] {
+            for value in ["null", "automatic"] {
+                assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{{field}: {value}}}\n")).is_err(), "{field}: {value}");
+            }
+        }
+        assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{}}\n")).is_ok());
+    }
+
+    #[test]
+    fn deployment_validates_docker_names_and_images() {
+        for name in ["-name", "_name", ".name", "bad/name", "bad name", "é"] {
+            assert!(deployment_from_str(&format!("version: 1\napp: {{name: '{name}', image: image, port: 1}}\n")).is_err(), "{name}");
+        }
+        for image in ["", " ", "-image", " image"] {
+            assert!(deployment_from_str(&format!("version: 1\napp: {{name: good, image: '{image}', port: 1}}\n")).is_err(), "{image}");
+        }
+        assert!(deployment_from_str("version: 1\napp: {name: 'A_1.test-name', image: 'repo/image:tag', port: 65535}\n").is_ok());
+    }
+
+    #[test]
+    fn deployment_converts_memory_exactly_and_checks_limits() {
+        for (input, expected) in [("1b", "1"), ("1kb", "1000"), ("1kib", "1024"), ("1.5mb", "1500000"), (".5mib", "524288"), ("9223372036854775807b", "9223372036854775807")] {
+            let deployment = deployment_from_str(&format!("{MINIMAL}resources: {{memory: {input}}}\n")).unwrap();
+            assert_eq!(deployment.memory.as_deref(), Some(expected), "{input}");
+        }
+        for input in ["0b", ".1b", "0.0001kb", "9223372036854775808b", "999999999999999999999999tb"] {
+            assert!(deployment_from_str(&format!("{MINIMAL}resources: {{memory: {input}}}\n")).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn deployment_checks_cpu_nano_cpu_bounds() {
+        for input in ["0", "-1", ".nan", ".inf", "0.0000000001", "9223372036.854776"] {
+            assert!(deployment_from_str(&format!("{MINIMAL}resources: {{cpu: {input}}}\n")).is_err(), "{input}");
+        }
+        for input in ["0.000000001", "0.5", "9223372036"] {
+            assert!(deployment_from_str(&format!("{MINIMAL}resources: {{cpu: {input}}}\n")).is_ok(), "{input}");
+        }
+    }
     fn validate(s: &str) -> Result<(), String> {
         let config: Config = serde_yaml::from_str(s).map_err(|e| e.to_string())?;
         config.validate().map_err(|e| e.to_string())

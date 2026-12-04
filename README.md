@@ -1,6 +1,6 @@
 # RustDock
 
-Fondasi workspace Rust untuk platform infrastruktur dan deployment. RustDock menyediakan CLI untuk membuat dan memvalidasi konfigurasi lokal serta menjalankan daemon lokal; deployment dan scheduler belum diimplementasikan.
+RustDock adalah fondasi platform deployment berbasis Rust. CLI dan daemon lokal mendukung deployment satu container per aplikasi menggunakan Docker.
 
 ## Struktur
 
@@ -33,6 +33,27 @@ Format versi 1 mewajibkan `version`, serta `app.name`, `app.image`, dan `app.por
 - Durasi menggunakan angka positif dan unit `ms`, `s`, `m`, `h`, atau `d`. Persentase menggunakan angka 0–100 diikuti `%`.
 - `vault.schedule`: cron numerik lima field, mendukung wildcard, daftar, rentang, dan langkah pada wildcard atau rentang. `vault.retention`: bilangan bulat positif.
 
+## Deployment Docker
+
+Instal dan jalankan Docker Engine dan Docker CLI pada host daemon. User yang menjalankan daemon harus mempunyai akses ke Docker; akses ini memberi hak istimewa besar terhadap host. Autentikasi registry mengikuti konfigurasi Docker user tersebut.
+
+```sh
+# Terminal pertama
+rustdock daemon start
+
+# Terminal kedua, di direktori repository
+rustdock deploy
+rustdock ps
+```
+
+Gunakan `rustdock deploy --file PATH` untuk memilih file konfigurasi, dan `--runtime-dir PATH` pada command daemon, deploy, atau ps jika menggunakan runtime directory khusus.
+
+`app.port` adalah port TCP container dan juga port host; binding hanya pada `127.0.0.1`, sehingga akses publik memerlukan reverse proxy atau pengaturan jaringan tambahan. `resources.memory` dan `resources.cpu` diterapkan sebagai batas Docker jika disediakan.
+
+Deployment memakai strategi replace: image baru di-pull sebelum container lama diganti, tetapi penggantian menyebabkan downtime. Jika pembuatan atau startup container baru gagal setelah container lama dihapus, aplikasi dapat tetap offline. Status running tidak menjamin aplikasi sehat atau siap menerima trafik.
+
+Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. RustDock tidak mengubah container asing yang namanya bertabrakan. Deployment menolak konfigurasi untuk fitur yang belum didukung: blue-green, rollback otomatis, route, watch, vault, stress, dan logs.
+
 ## Daemon
 
 Jalankan daemon di foreground pada satu terminal:
@@ -47,7 +68,7 @@ Periksa statusnya dari terminal lain:
 ./target/release/rustdock daemon status
 ```
 
-Hentikan daemon dengan `Ctrl+C` atau sinyal `SIGTERM`. Daemon menggunakan Unix socket lokal, tidak membuka port jaringan, dan belum menjalankan deployment maupun job terjadwal. File `rustdock.yaml` di repository tidak otomatis dimuat oleh daemon.
+Hentikan daemon dengan `Ctrl+C` atau sinyal `SIGTERM`. Daemon menggunakan Unix socket lokal dan tidak membuka port jaringan. Daemon belum menjalankan job terjadwal; `rustdock.yaml` di repository dibaca oleh CLI saat `deploy`, bukan otomatis oleh daemon.
 
 Secara default direktori runtime adalah `$XDG_RUNTIME_DIR/rustdock` bila `XDG_RUNTIME_DIR` tersedia, atau `$HOME/.rustdock/run` jika tidak. Gunakan `--runtime-dir PATH` pada `start` dan `status` untuk memilih direktori lain; kedua command harus menggunakan direktori yang sama. Direktori runtime harus privat dan dimiliki user yang menjalankan daemon. Satu daemon dapat berjalan per direktori runtime.
 

@@ -9,14 +9,39 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const SOCKET: &str = "daemon.sock";
 const LOCK: &str = "daemon.lock";
-const REQUEST: &[u8] = b"PING\n";
-const RESPONSE: &[u8] = b"PONG\n";
-const MAX_MESSAGE: usize = 64;
+const VERSION: u8 = 1;
+const MAX_MESSAGE: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
+const DEPLOY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_CLIENTS: usize = 64;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    version: u8,
+    operation: Operation,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", content = "yaml", rename_all = "snake_case")]
+enum Operation {
+    Status,
+    Deploy(String),
+    List,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Response {
+    version: u8,
+    result: Result<String, String>,
+}
 
 fn context(action: &str, err: io::Error) -> io::Error {
     io::Error::new(err.kind(), format!("{action}: {err}"))
@@ -231,16 +256,20 @@ fn write_message(stream: &mut UnixStream, message: &[u8], signal: Option<RawFd>,
     Ok(())
 }
 
-fn read_message(stream: &mut UnixStream, buf: &mut [u8; MAX_MESSAGE], signal: Option<RawFd>, deadline: Instant) -> io::Result<usize> {
-    let mut len = 0;
+fn read_message(stream: &mut UnixStream, signal: Option<RawFd>, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut message = Vec::new();
+    let mut buf = [0u8; 8192];
     loop {
         wait_ready(stream.as_raw_fd(), libc::POLLIN, signal, Some(deadline))?;
-        match stream.read(&mut buf[len..]) {
+        match stream.read(&mut buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "daemon socket closed before a complete message")),
             Ok(n) => {
-                len += n;
-                if buf[..len].contains(&b'\n') { return Ok(len); }
-                if len == MAX_MESSAGE {
+                if message.len() + n > MAX_MESSAGE {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon message exceeds the size limit"));
+                }
+                message.extend_from_slice(&buf[..n]);
+                if message.contains(&b'\n') { return Ok(message); }
+                if message.len() == MAX_MESSAGE {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon message exceeds the size limit"));
                 }
             }
@@ -250,33 +279,79 @@ fn read_message(stream: &mut UnixStream, buf: &mut [u8; MAX_MESSAGE], signal: Op
     }
 }
 
+fn send_json<T: serde::Serialize>(stream: &mut UnixStream, value: &T, signal: Option<RawFd>, deadline: Instant) -> io::Result<()> {
+    let mut message = serde_json::to_vec(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if message.len() >= MAX_MESSAGE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon message exceeds the size limit"));
+    }
+    message.push(b'\n');
+    write_message(stream, &message, signal, deadline)
+}
+
+fn handle_client(mut stream: UnixStream, signal: RawFd, deployment: &Mutex<()>) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let message = read_message(&mut stream, Some(signal), deadline)?;
+    let request: Request = serde_json::from_slice(&message)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let result = if request.version != VERSION {
+        Err(format!("unsupported protocol version: {}", request.version))
+    } else {
+        match request.operation {
+            Operation::Status => Ok(String::new()),
+            Operation::List => rustdock_deploy::list().map_err(|e| e.to_string()),
+            Operation::Deploy(yaml) => match rustdock_config::deployment_from_str(&yaml) {
+                Err(e) => Err(e.to_string()),
+                Ok(spec) => {
+                    let _guard = deployment.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut fd = libc::pollfd { fd: signal, events: libc::POLLIN, revents: 0 };
+                    if unsafe { libc::poll(&mut fd, 1, 0) } != 0 {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "daemon shutdown requested"));
+                    }
+                    rustdock_deploy::deploy(&spec).map_err(|e| e.to_string())
+                }
+            },
+        }
+    };
+    send_json(&mut stream, &Response { version: VERSION, result }, Some(signal), Instant::now() + TIMEOUT)
+}
+
 fn serve(listener: &UnixListener, signal: RawFd) -> io::Result<()> {
-    loop {
+    let deployment = Arc::new(Mutex::new(()));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let result = loop {
         match wait_ready(listener.as_raw_fd(), libc::POLLIN, Some(signal), None) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
-            Err(e) => return Err(context("waiting for daemon connections", e)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => break Ok(()),
+            Err(e) => break Err(context("waiting for daemon connections", e)),
             Ok(()) => {}
         }
-        let (mut stream, _) = match listener.accept() {
+        let (stream, _) = match listener.accept() {
             Ok(connection) => connection,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(context("accepting daemon connection", e)),
+            Err(e) => break Err(context("accepting daemon connection", e)),
         };
-        stream.set_nonblocking(true)?;
-        let deadline = Instant::now() + TIMEOUT;
-        let mut message = [0u8; MAX_MESSAGE];
-        let result = read_message(&mut stream, &mut message, Some(signal), deadline).and_then(|len| {
-            if &message[..len] != REQUEST {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon request"));
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let _ = workers.swap_remove(index).join();
+            } else {
+                index += 1;
             }
-            write_message(&mut stream, RESPONSE, Some(signal), deadline)
-        });
-        match result {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(()),
-            Err(e) => eprintln!("daemon client error: {e}"),
-            Ok(()) => {}
         }
-    }
+        if workers.len() >= MAX_CLIENTS { continue; }
+        let deployment = Arc::clone(&deployment);
+        workers.push(thread::spawn(move || {
+            if let Err(e) = handle_client(stream, signal, &deployment) {
+                if e.kind() != io::ErrorKind::Interrupted {
+                    eprintln!("daemon client error: {e}");
+                }
+            }
+        }));
+    };
+    // Keep the signal pipe, listener and lock alive until all Docker commands
+    // have finished and their children have been reaped.
+    for worker in workers { let _ = worker.join(); }
+    result
 }
 
 /// Run the daemon in the foreground until SIGINT or SIGTERM.
@@ -331,34 +406,90 @@ fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
-/// Check that the daemon responds to a status request.
-pub fn status(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+fn request(runtime_dir: Option<&Path>, operation: Operation, response_timeout: Duration) -> Result<String, Box<dyn std::error::Error>> {
     let runtime = Runtime::open(runtime_dir, false)?;
     if runtime.socket_stat()?.is_none() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "daemon socket not found").into());
     }
     let deadline = Instant::now() + TIMEOUT;
     let mut stream = connect(&runtime.path.join(SOCKET), deadline).map_err(|e| context("connecting to daemon", e))?;
-    write_message(&mut stream, REQUEST, None, deadline).map_err(|e| context("sending daemon status request", e))?;
-    let mut response = [0u8; MAX_MESSAGE];
-    let len = read_message(&mut stream, &mut response, None, deadline).map_err(|e| context("reading daemon status response", e))?;
-    if &response[..len] != RESPONSE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon status response").into());
+    send_json(&mut stream, &Request { version: VERSION, operation }, None, deadline)
+        .map_err(|e| context("sending daemon request", e))?;
+    let response_deadline = if response_timeout == TIMEOUT { deadline } else { Instant::now() + response_timeout };
+    let response = read_message(&mut stream, None, response_deadline)
+        .map_err(|e| context("reading daemon response", e))?;
+    let response: Response = serde_json::from_slice(&response)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if response.version != VERSION {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported daemon protocol version").into());
     }
-    Ok(())
+    response.result.map_err(|e| io::Error::new(io::ErrorKind::Other, e).into())
+}
+
+/// Check that the daemon responds to a status request.
+pub fn status(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    request(runtime_dir, Operation::Status, TIMEOUT).map(|_| ())
+}
+
+/// Submit a YAML deployment to the daemon.
+pub fn deploy(runtime_dir: Option<&Path>, yaml: &str) -> Result<String, Box<dyn std::error::Error>> {
+    request(runtime_dir, Operation::Deploy(yaml.to_owned()), DEPLOY_TIMEOUT)
+}
+
+/// List deployments known to Docker.
+pub fn list(runtime_dir: Option<&Path>) -> Result<String, Box<dyn std::error::Error>> {
+    request(runtime_dir, Operation::List, DEPLOY_TIMEOUT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn exchange(request: Request) -> Response {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (signal, _signal_write) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), &Mutex::new(())));
+        send_json(&mut client, &request, None, Instant::now() + TIMEOUT).unwrap();
+        let bytes = read_message(&mut client, None, Instant::now() + TIMEOUT).unwrap();
+        worker.join().unwrap().unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn status_round_trip_and_version_rejection() {
+        let response = exchange(Request { version: VERSION, operation: Operation::Status });
+        assert_eq!(response.version, VERSION);
+        assert_eq!(response.result.unwrap(), "");
+        let response = exchange(Request { version: VERSION + 1, operation: Operation::Status });
+        assert!(response.result.unwrap_err().contains("version"));
+    }
+
+    #[test]
+    fn deployment_is_validated_by_server() {
+        let response = exchange(Request { version: VERSION, operation: Operation::Deploy("not a deployment".into()) });
+        assert!(response.result.is_err());
+    }
+
+    #[test]
+    fn stalled_client_does_not_block_status() {
+        let (_stalled_client, stalled_server) = UnixStream::pair().unwrap();
+        let (signal, mut signal_write) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || handle_client(stalled_server, signal.as_raw_fd(), &Mutex::new(())));
+        let response = exchange(Request { version: VERSION, operation: Operation::Status });
+        assert!(response.result.is_ok());
+        signal_write.write_all(b"x").unwrap();
+        assert_eq!(worker.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
     #[test]
     fn oversized_request_is_rejected() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
-        client.write_all(&[b'x'; MAX_MESSAGE]).unwrap();
-        let mut message = [0; MAX_MESSAGE];
-        let err = read_message(&mut server, &mut message, None, Instant::now() + TIMEOUT).unwrap_err();
+        let writer = thread::spawn(move || { let _ = client.write_all(&vec![b'x'; MAX_MESSAGE]); });
+        let err = read_message(&mut server, None, Instant::now() + TIMEOUT).unwrap_err();
+        drop(server);
+        writer.join().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
@@ -368,8 +499,7 @@ mod tests {
         server.set_nonblocking(true).unwrap();
         let (signal_read, mut signal_write) = UnixStream::pair().unwrap();
         signal_write.write_all(b"x").unwrap();
-        let mut message = [0; MAX_MESSAGE];
-        let err = read_message(&mut server, &mut message, Some(signal_read.as_raw_fd()), Instant::now() + TIMEOUT).unwrap_err();
+        let err = read_message(&mut server, Some(signal_read.as_raw_fd()), Instant::now() + TIMEOUT).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 }
