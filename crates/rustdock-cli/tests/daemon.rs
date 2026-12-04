@@ -266,11 +266,19 @@ fn mock_request(runtime: &Path, args: &[&str], response: &str) -> (std::process:
         stream.write_all(response.as_bytes()).unwrap();
         serde_json::from_str(&request).unwrap()
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_rustdock"))
+    let mut child = Process(Command::new(env!("CARGO_BIN_EXE_rustdock"))
         .current_dir(runtime)
         .args(args)
-        .output()
-        .unwrap();
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap());
+    let status = child.wait(WAIT);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child.0.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+    child.0.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    let output = std::process::Output { status, stdout, stderr };
     let request = server.join().unwrap();
     fs::remove_file(runtime.join("daemon.sock")).unwrap();
     (output, request)
@@ -405,4 +413,77 @@ fn deployment_commands_report_unavailable_daemon() {
         assert!(!output.status.success());
         assert!(!output.stderr.is_empty());
     }
+}
+
+#[test]
+fn lifecycle_and_logs_requests_and_errors() {
+    let dir = TestDir::new();
+    let runtime = dir.0.to_str().unwrap();
+    for action in ["restart", "stop", "remove"] {
+        let (output, request) = mock_request(&dir.0, &[action, "app", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Ok\":\"done\"}}\n");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"done\n");
+        assert_eq!(request["operation"]["type"], "lifecycle");
+        assert_eq!(request["operation"]["yaml"]["action"], action);
+        assert_eq!(request["operation"]["yaml"]["name"], "app");
+    }
+    for (options, tail, follow) in [
+        (vec!["logs", "app", "--runtime-dir", runtime], 100, false),
+        (vec!["logs", "app", "--tail", "0", "--follow", "--runtime-dir", runtime], 0, true),
+        (vec!["logs", "app", "--tail", "18446744073709551615", "--runtime-dir", runtime], u64::MAX, false),
+    ] {
+        let (output, request) = mock_request(&dir.0, &options, "{\"version\":1,\"bytes\":[0,255,10]}\n{\"version\":1,\"result\":{\"Ok\":\"\"}}\n");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, [0, 255, 10]);
+        assert_eq!(request["operation"]["type"], "logs");
+        assert_eq!(request["operation"]["yaml"]["name"], "app");
+        assert_eq!(request["operation"]["yaml"]["tail"], tail);
+        assert_eq!(request["operation"]["yaml"]["follow"], follow);
+    }
+    let (output, _) = mock_request(&dir.0, &["logs", "app", "--runtime-dir", runtime], "{\"version\":1,\"bytes\":[120]}\n{\"version\":1,\"result\":{\"Err\":\"docker failed\"}}\n");
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"x");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("docker failed"));
+}
+
+#[test]
+fn logs_flush_before_completion() {
+    let dir = TestDir::new();
+    let listener = UnixListener::bind(dir.0.join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Process(Command::new(env!("CARGO_BIN_EXE_rustdock"))
+        .args(["logs", "app", "--follow", "--runtime-dir", dir.0.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap());
+    let deadline = Instant::now() + WAIT;
+    let (mut stream, _) = loop {
+        match listener.accept() {
+            Ok(connection) => break connection,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "CLI did not connect");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("accept failed: {err}"),
+        }
+    };
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut request = String::new();
+    BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+    stream.write_all(b"{\"version\":1,\"bytes\":[0,255,120]}\n").unwrap();
+    let mut stdout = child.0.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut chunk = [0; 3];
+        stdout.read_exact(&mut chunk).unwrap();
+        sender.send(chunk).unwrap();
+    });
+    assert_eq!(receiver.recv_timeout(WAIT).expect("logs were not flushed"), [0, 255, 120]);
+    stream.write_all(b"{\"version\":1,\"result\":{\"Ok\":\"\"}}\n").unwrap();
+    reader.join().unwrap();
+    let status = child.wait(WAIT);
+    let mut stderr = Vec::new();
+    child.0.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
 }

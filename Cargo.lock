@@ -116,6 +116,7 @@ dependencies = [
 name = "rustdock-deploy"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rustdock-config",
  "serde_json",
 ]

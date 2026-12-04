@@ -125,3 +125,27 @@ fn daemon_rejects_invalid_options() {
         assert_error(&dir.run(args));
     }
 }
+
+#[test]
+fn lifecycle_commands_reject_invalid_arguments() {
+    let dir = TestDir::new();
+    for args in [
+        &["logs"][..],
+        &["stop"][..],
+        &["logs", "bad/name"][..],
+        &["logs", "app", "--tail"][..],
+        &["logs", "app", "--tail", "-1"][..],
+        &["logs", "app", "--tail", "+1"][..],
+        &["logs", "app", "--tail", "18446744073709551616"][..],
+        &["logs", "app", "--tail", "1", "--tail", "2"][..],
+        &["logs", "app", "--follow", "--follow"][..],
+        &["logs", "app", "--runtime-dir"][..],
+        &["logs", "app", "--runtime-dir", "one", "--runtime-dir", "two"][..],
+        &["logs", "app", "extra"][..],
+        &["restart", "app", "--follow"][..],
+        &["stop", "app", "--tail", "0"][..],
+        &["remove", "app", "--unknown"][..],
+    ] {
+        assert_error(&dir.run(args));
+    }
+}

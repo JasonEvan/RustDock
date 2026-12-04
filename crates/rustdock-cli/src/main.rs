@@ -17,6 +17,11 @@ Commands:
                    Stop menunggu pekerjaan Docker yang sedang berjalan selesai.
   deploy           Deploy aplikasi [--file PATH] [--runtime-dir PATH]
   ps               Menampilkan deployment [--runtime-dir PATH]
+  logs <app>       Menampilkan log [--follow] [--tail N] [--runtime-dir PATH] (default 100)
+  restart <app>    Memulai ulang aplikasi [--runtime-dir PATH]
+  stop <app>       Menghentikan aplikasi [--runtime-dir PATH]
+  remove <app>     Menghapus container dan writable layer [--runtime-dir PATH];
+                   image dan volume tidak dihapus.
 
 Opsi:
   -h, --help       Menampilkan bantuan
@@ -130,6 +135,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (_, runtime_dir) = deployment_options(options, false)?;
             print_result(&rustdock_daemon::list(runtime_dir)?);
         }
+        [command, name, options @ ..] if command == "logs" || command == "restart" || command == "stop" || command == "remove" => {
+            let name = name.to_str().ok_or("Nama aplikasi harus berupa UTF-8")?;
+            rustdock_config::validate_app_name(name)?;
+            let (runtime_dir, tail, follow) = lifecycle_options(options, command == "logs")?;
+            if command == "logs" {
+                let mut stdout = std::io::stdout().lock();
+                let mut output_error = None;
+                let result = rustdock_daemon::logs(runtime_dir, name, tail, follow, &mut |chunk| {
+                    match stdout.write_all(chunk).and_then(|()| stdout.flush()) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            output_error = Some(err);
+                            false
+                        }
+                    }
+                });
+                if let Some(err) = output_error {
+                    return Err(err.into());
+                }
+                result?;
+            } else {
+                print_result(&rustdock_daemon::lifecycle(runtime_dir, command.to_str().unwrap(), name)?);
+            }
+        }
         _ => return Err("Perintah atau argumen tidak dikenal. Gunakan rustdock --help.".into()),
     }
     Ok(())
@@ -160,6 +189,45 @@ fn deployment_options(
         *target = Some(Path::new(value));
     }
     Ok((file, runtime_dir))
+}
+
+fn lifecycle_options(
+    options: &[OsString],
+    allow_logs: bool,
+) -> Result<(Option<&Path>, u64, bool), Box<dyn std::error::Error>> {
+    let mut runtime_dir = None;
+    let mut tail = None;
+    let mut follow = false;
+    let mut args = options.iter();
+    while let Some(option) = args.next() {
+        if option == "--runtime-dir" {
+            if runtime_dir.is_some() {
+                return Err("Opsi --runtime-dir diberikan lebih dari sekali".into());
+            }
+            let value = args.next().ok_or("Opsi --runtime-dir memerlukan PATH")?;
+            if value.to_string_lossy().starts_with("--") {
+                return Err("Opsi --runtime-dir memerlukan PATH".into());
+            }
+            runtime_dir = Some(Path::new(value));
+        } else if option == "--follow" && allow_logs {
+            if follow {
+                return Err("Opsi --follow diberikan lebih dari sekali".into());
+            }
+            follow = true;
+        } else if option == "--tail" && allow_logs {
+            if tail.is_some() {
+                return Err("Opsi --tail diberikan lebih dari sekali".into());
+            }
+            let value = args.next().and_then(|v| v.to_str()).ok_or("Opsi --tail memerlukan angka")?;
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Opsi --tail memerlukan angka nonnegatif".into());
+            }
+            tail = Some(value.parse::<u64>().map_err(|_| "Opsi --tail di luar rentang u64")?);
+        } else {
+            return Err(format!("Opsi tidak dikenal: {}", option.to_string_lossy()).into());
+        }
+    }
+    Ok((runtime_dir, tail.unwrap_or(100), follow))
 }
 
 fn daemon_options(

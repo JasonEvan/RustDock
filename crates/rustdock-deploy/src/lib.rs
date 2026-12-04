@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -112,6 +113,107 @@ impl Docker {
         let output = self.command(["inspect", "--format", "{{json .}}", id])?;
         Ok(serde_json::from_str(&output)?)
     }
+    fn owned_container(&self, app: &str) -> Result<(String, Value)> {
+        rustdock_config::validate_app_name(app).map_err(|err| io::Error::other(err.to_string()))?;
+        let name = format!("rustdock-{app}");
+        let containers = self.containers(false)?;
+        let mut matches = containers.iter().filter(|container| {
+            container["Names"].as_str().is_some_and(|names| names.split(',').any(|candidate| candidate == name))
+        });
+        let container = matches.next().ok_or_else(|| io::Error::other(format!("container {name} not found")))?;
+        if matches.next().is_some() {
+            return Err(io::Error::other(format!("multiple containers named {name}")).into());
+        }
+        let id = field(container, "ID")?;
+        if id.is_empty() || id.starts_with('-') {
+            return Err(io::Error::other("docker output contains an invalid container ID").into());
+        }
+        let inspected = self.inspect(id)?;
+        if inspected["Id"].as_str() != Some(id) {
+            return Err(io::Error::other(format!("docker inspect returned a different container ID for {name}")).into());
+        }
+        let labels = &inspected["Config"]["Labels"];
+        if labels[OWNER_LABEL].as_str() != Some(OWNER) || labels[APP_LABEL].as_str() != Some(app) {
+            return Err(io::Error::other(format!("container {name} is not owned by RustDock for app {app}")).into());
+        }
+        Ok((id.to_owned(), inspected))
+    }
+
+    fn lifecycle(&self, action: &str, name: &str) -> Result<String> {
+        if !matches!(action, "stop" | "restart" | "remove") {
+            return Err(io::Error::other(format!("unknown lifecycle action {action}")).into());
+        }
+        let (id, inspected) = self.owned_container(name)?;
+        let running = inspected["State"]["Running"].as_bool()
+            .ok_or_else(|| io::Error::other(format!("docker inspect did not report running state for {id}")))?;
+        match action {
+            "stop" if !running => return Ok(format!("Stopped {name}")),
+            "remove" if running => return Err(io::Error::other(format!("container {name} is running; stop it before removing")).into()),
+            "remove" => { self.command(["rm", &id])?; }
+            _ => { self.command([action, &id])?; }
+        }
+        Ok(format!("{} {name}", match action { "stop" => "Stopped", "restart" => "Restarted", _ => "Removed" }))
+    }
+
+    fn logs(&self, name: &str, tail: u64, follow: bool, progress: &mut dyn FnMut(&[u8]) -> bool, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let (id, _) = self.owned_container(name)?;
+        if cancelled() { return Ok(()); }
+        let mut command = Command::new(&self.executable);
+        command.args(["logs", "--tail", &tail.to_string()]);
+        if follow { command.arg("--follow"); }
+        let mut child = command.arg(&id).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let mut fds = [
+            libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: stderr.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        let mut pipes: [Box<dyn Read>; 2] = [Box::new(stdout), Box::new(stderr)];
+        let mut detail = Vec::new();
+        let result = (|| -> Result<bool> {
+            while fds.iter().any(|fd| fd.fd >= 0) {
+                if cancelled() { return Ok(false); }
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted { continue; }
+                    return Err(err.into());
+                }
+                for i in 0..2 {
+                    if fds[i].fd < 0 || fds[i].revents == 0 { continue; }
+                    let mut buf = [0; 4096];
+                    match pipes[i].read(&mut buf) {
+                        Ok(0) => fds[i].fd = -1,
+                        Ok(n) => {
+                            if i == 1 {
+                                if detail.len() + n > 8192 {
+                                    let excess = detail.len() + n - 8192;
+                                    detail.drain(..excess);
+                                }
+                                detail.extend_from_slice(&buf[..n]);
+                            }
+                            if !progress(&buf[..n]) { return Ok(false); }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            loop {
+                if cancelled() { return Ok(false); }
+                if child.try_wait()?.is_some() { return Ok(true); }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })();
+        if !matches!(result, Ok(true)) { let _ = child.kill(); }
+        let status = child.wait()?;
+        if !result? { return Ok(()); }
+        if !status.success() {
+            return Err(io::Error::other(format!("docker logs {id} failed ({status}): {}", String::from_utf8_lossy(&detail).trim())).into());
+        }
+        Ok(())
+    }
+
 
     fn deploy(&self, spec: &Deployment, progress: &mut dyn FnMut(&str)) -> Result<String> {
         // Pull before changing a running deployment, including when the image is already cached.
@@ -237,6 +339,16 @@ pub fn deploy(spec: &Deployment, progress: &mut dyn FnMut(&str)) -> Result<Strin
 /// List RustDock-owned containers, including stopped containers.
 pub fn list() -> Result<String> {
     Docker::new().list()
+}
+
+/// Stop, restart, or remove an owned application container.
+pub fn lifecycle(action: &str, name: &str) -> Result<String> {
+    Docker::new().lifecycle(action, name)
+}
+
+/// Stream both Docker log streams until completion or cancellation.
+pub fn logs(name: &str, tail: u64, follow: bool, progress: &mut dyn FnMut(&[u8]) -> bool, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    Docker::new().logs(name, tail, follow, progress, cancelled)
 }
 
 #[cfg(test)]
@@ -397,4 +509,81 @@ done"#);
         assert!(output.contains("rustdock-app\timage:latest\tExited (1)"));
         assert!(fake.calls().contains("ps -a --filter label=rustdock.owner=rustdock"));
     }
+    #[test]
+    fn lifecycle_checks_identity_and_running_state() {
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"abc","Names":"rustdock-app"}' ;;
+inspect) echo '{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":false}}' ;;
+stop|restart|rm) ;;
+esac"#);
+        fake.docker.lifecycle("stop", "app").unwrap();
+        fake.docker.lifecycle("restart", "app").unwrap();
+        fake.docker.lifecycle("remove", "app").unwrap();
+        let calls = fake.calls();
+        assert!(!calls.lines().any(|line| line == "stop abc"));
+        assert!(calls.lines().any(|line| line == "restart abc"));
+        assert!(calls.lines().any(|line| line == "rm abc"));
+    }
+
+    #[test]
+    fn lifecycle_refuses_ambiguous_foreign_and_running_containers() {
+        for inspect in [
+            r#"{"Id":"wrong","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":false}}"#,
+            r#"{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"other"}},"State":{"Running":false}}"#,
+            r#"{"Id":"abc","Config":{"Labels":{"rustdock.owner":"other","rustdock.app":"app"}},"State":{"Running":false}}"#,
+            r#"{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":true}}"#,
+        ] {
+            let fake = Fake::new(&format!(r#"case "$1" in
+ps) echo '{{"ID":"abc","Names":"rustdock-app"}}' ;;
+inspect) echo '{inspect}' ;;
+esac"#));
+            assert!(fake.docker.lifecycle("remove", "app").is_err());
+            assert!(!fake.calls().lines().any(|line| line.starts_with("rm ")));
+        }
+        let fake = Fake::new(r#"echo '{"ID":"abc","Names":"rustdock-app"}'
+echo '{"ID":"def","Names":"rustdock-app"}'"#);
+        assert!(fake.docker.lifecycle("stop", "app").unwrap_err().to_string().contains("multiple"));
+        assert_eq!(fake.calls().lines().count(), 1);
+    }
+
+    #[test]
+    fn logs_stream_bytes_and_report_docker_failure() {
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"abc","Names":"rustdock-app"}' ;;
+inspect) echo '{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}}}' ;;
+logs) printf '\377stdout'; printf 'docker-error' >&2; exit 7 ;;
+esac"#);
+        let mut bytes = Vec::new();
+        let error = fake.docker.logs("app", 0, true, &mut |chunk| { bytes.extend_from_slice(chunk); true }, &|| false).unwrap_err();
+        assert!(bytes.contains(&0xff));
+        assert!(bytes.windows(12).any(|b| b == b"docker-error"));
+        assert!(error.to_string().contains("docker-error"));
+        assert!(fake.calls().lines().any(|line| line == "logs --tail 0 --follow abc"));
+    }
+
+    #[test]
+    fn logs_cancel_idle_child() {
+        use std::time::{Duration, Instant};
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"abc","Names":"rustdock-app"}' ;;
+inspect) echo '{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}}}' ;;
+logs) exec sleep 30 ;;
+esac"#);
+        let start = Instant::now();
+        fake.docker.logs("app", 100, true, &mut |_| true, &|| start.elapsed() > Duration::from_millis(200)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn logs_disconnect_stops_child() {
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"abc","Names":"rustdock-app"}' ;;
+inspect) echo '{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}}}' ;;
+logs) printf x; exec sleep 30 ;;
+esac"#);
+        let start = std::time::Instant::now();
+        fake.docker.logs("app", 100, true, &mut |_| false, &|| false).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
 }

@@ -95,6 +95,15 @@ fn memory_bytes(value: &str) -> Result<String, ConfigError> {
     Ok(bytes.to_string())
 }
 
+/// Validate an application name using Docker's container-name syntax.
+pub fn validate_app_name(name: &str) -> Result<(), Box<dyn Error>> {
+    if !name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
+        return Err(Box::new(invalid("app.name", "must match Docker's [a-zA-Z0-9][a-zA-Z0-9_.-]* name format")));
+    }
+    Ok(())
+}
+
 /// Parse and validate a configuration for the currently supported deployment.
 pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
     let value: serde_yaml::Value = serde_yaml::from_str(text)?;
@@ -114,11 +123,7 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
     }
     let config: Config = serde_yaml::from_value(value)?;
     config.validate()?;
-    let name = &config.app.name;
-    if !name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) {
-        return Err(Box::new(invalid("app.name", "must match Docker's [a-zA-Z0-9][a-zA-Z0-9_.-]* name format")));
-    }
+    validate_app_name(&config.app.name)?;
     if config.app.image.trim() != config.app.image || config.app.image.starts_with('-') {
         return Err(Box::new(invalid("app.image", "must not have surrounding whitespace or start with '-'")));
     }

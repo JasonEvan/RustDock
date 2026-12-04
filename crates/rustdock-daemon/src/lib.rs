@@ -39,6 +39,8 @@ enum Operation {
     Stop,
     Deploy(String),
     List,
+    Lifecycle { action: String, name: String },
+    Logs { name: String, tail: u64, follow: bool },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -53,6 +55,20 @@ struct Response {
 struct Progress {
     version: u8,
     progress: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogEvent {
+    version: u8,
+    bytes: Vec<u8>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum LogResponse {
+    Final(Response),
+    Event(LogEvent),
 }
 
 #[derive(serde::Deserialize)]
@@ -293,7 +309,7 @@ fn write_message(stream: &mut UnixStream, message: &[u8], signal: Option<RawFd>,
     Ok(())
 }
 
-fn read_frame(stream: &mut UnixStream, pending: &mut Vec<u8>, signal: Option<RawFd>, deadline: Instant) -> io::Result<Vec<u8>> {
+fn read_frame_until(stream: &mut UnixStream, pending: &mut Vec<u8>, signal: Option<RawFd>, deadline: Option<Instant>) -> io::Result<Vec<u8>> {
     let mut buf = [0u8; 8192];
     loop {
         if let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
@@ -305,7 +321,7 @@ fn read_frame(stream: &mut UnixStream, pending: &mut Vec<u8>, signal: Option<Raw
         if pending.len() >= MAX_MESSAGE {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon message exceeds the size limit"));
         }
-        wait_ready(stream.as_raw_fd(), libc::POLLIN, signal, Some(deadline))?;
+        wait_ready(stream.as_raw_fd(), libc::POLLIN, signal, deadline)?;
         match stream.read(&mut buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "daemon socket closed before a complete message")),
             Ok(n) => pending.extend_from_slice(&buf[..n]),
@@ -313,6 +329,10 @@ fn read_frame(stream: &mut UnixStream, pending: &mut Vec<u8>, signal: Option<Raw
             Err(e) => return Err(e),
         }
     }
+}
+
+fn read_frame(stream: &mut UnixStream, pending: &mut Vec<u8>, signal: Option<RawFd>, deadline: Instant) -> io::Result<Vec<u8>> {
+    read_frame_until(stream, pending, signal, Some(deadline))
 }
 
 fn read_message(stream: &mut UnixStream, signal: Option<RawFd>, deadline: Instant) -> io::Result<Vec<u8>> {
@@ -326,6 +346,27 @@ fn send_json<T: serde::Serialize>(stream: &mut UnixStream, value: &T, signal: Op
     }
     message.push(b'\n');
     write_message(stream, &message, signal, deadline)
+}
+
+// Check both shutdown and peer closure without consuming any client data.
+fn session_cancelled(socket: RawFd, signal: RawFd) -> bool {
+    let mut fds = [
+        libc::pollfd { fd: socket, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: signal, events: libc::POLLIN, revents: 0 },
+    ];
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) };
+    if ready < 0 {
+        return io::Error::last_os_error().kind() != io::ErrorKind::Interrupted;
+    }
+    if fds[1].revents != 0 || fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    if fds[0].revents & libc::POLLIN != 0 {
+        let mut byte = 0u8;
+        let n = unsafe { libc::recv(socket, &mut byte as *mut u8 as *mut libc::c_void, 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        return n == 0 || (n < 0 && !matches!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted));
+    }
+    false
 }
 
 fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream, deployment: &Mutex<()>) -> io::Result<()> {
@@ -342,6 +383,28 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
             Operation::Status => Ok(String::new()),
             Operation::Stop => Ok(String::new()),
             Operation::List => rustdock_deploy::list().map_err(|e| e.to_string()),
+            Operation::Lifecycle { action, name } => {
+                let _guard = deployment.lock().unwrap_or_else(|e| e.into_inner());
+                if session_cancelled(stream.as_raw_fd(), signal) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "daemon shutdown or client disconnect"));
+                }
+                rustdock_deploy::lifecycle(&action, &name).map_err(|e| e.to_string())
+            }
+            Operation::Logs { name, tail, follow } => {
+                let socket = stream.as_raw_fd();
+                let cancelled = || session_cancelled(socket, signal);
+                let mut progress = |bytes: &[u8]| {
+                    for chunk in bytes.chunks(4096) {
+                        let event = LogEvent { version: VERSION, bytes: chunk.to_vec() };
+                        if send_json(&mut stream, &event, Some(signal), Instant::now() + TIMEOUT).is_err() {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                rustdock_deploy::logs(&name, tail, follow, &mut progress, &cancelled)
+                    .map(|()| String::new()).map_err(|e| e.to_string())
+            }
             Operation::Deploy(yaml) => match rustdock_config::deployment_from_str(&yaml) {
                 Err(e) => Err(e.to_string()),
                 Ok(spec) => {
@@ -409,6 +472,8 @@ fn serve(listener: &UnixListener, signal: RawFd, shutdown: &UnixStream) -> io::R
             }
         }));
     };
+    // Wake sessions even if the accept loop exits for an unexpected error.
+    let _ = (&*shutdown).write_all(&[1]);
     // Keep the signal pipe, listener and lock alive until all Docker commands
     // have finished and their children have been reaped.
     for worker in workers { let _ = worker.join(); }
@@ -601,8 +666,88 @@ pub fn list(runtime_dir: Option<&Path>) -> Result<String, Box<dyn std::error::Er
     request(runtime_dir, Operation::List, DEPLOY_TIMEOUT, None)
 }
 
+/// Apply a lifecycle operation to a managed application.
+pub fn lifecycle(runtime: Option<&Path>, action: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    rustdock_config::validate_app_name(name)?;
+    request(runtime, Operation::Lifecycle { action: action.to_owned(), name: name.to_owned() }, DEPLOY_TIMEOUT, None)
+}
+
+/// Stream application logs until completion or until the callback returns false.
+pub fn logs(runtime: Option<&Path>, name: &str, tail: u64, follow: bool, progress: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Box<dyn std::error::Error>> {
+    rustdock_config::validate_app_name(name)?;
+    let runtime = Runtime::open(runtime, false)?;
+    if runtime.socket_stat()?.is_none() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "daemon socket not found").into());
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = connect(&runtime.path.join(SOCKET), deadline).map_err(|e| context("connecting to daemon", e))?;
+    send_json(&mut stream, &Request { version: VERSION, operation: Operation::Logs { name: name.to_owned(), tail, follow } }, None, deadline)
+        .map_err(|e| context("sending daemon request", e))?;
+    read_logs(&mut stream, progress)
+}
+
+fn read_logs(stream: &mut UnixStream, progress: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut pending = Vec::new();
+    loop {
+        let frame = read_frame_until(stream, &mut pending, None, None)
+            .map_err(|e| context("reading daemon logs", e))?;
+        let response: LogResponse = serde_json::from_slice(&frame)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        match response {
+            LogResponse::Final(response) => {
+                if response.version != VERSION {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported daemon protocol version").into());
+                }
+                return response.result.map(|_| ()).map_err(|e| io::Error::new(io::ErrorKind::Other, e).into());
+            }
+            LogResponse::Event(event) => {
+                if event.version != VERSION || event.bytes.len() > 4096 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon log event").into());
+                }
+                if !progress(&event.bytes) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "log callback stopped the stream").into());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn logs_preserve_binary_events_and_report_final_errors() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        server.write_all(b"{\"version\":1,\"bytes\":[0,255,10]}\n{\"version\":1,\"result\":{\"Err\":\"docker failed\"}}\n").unwrap();
+        let mut bytes = Vec::new();
+        let err = read_logs(&mut client, &mut |chunk| { bytes.extend_from_slice(chunk); true }).unwrap_err();
+        assert_eq!(bytes, [0, 255, 10]);
+        assert_eq!(err.to_string(), "docker failed");
+    }
+
+    #[test]
+    fn rejected_log_event_closes_connection() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        server.write_all(b"{\"version\":1,\"bytes\":[42]}\n").unwrap();
+        assert_eq!(read_logs(&mut client, &mut |_| false).unwrap_err().downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::Interrupted);
+        let mut byte = [0];
+        assert_eq!(server.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
+    fn idle_session_detects_disconnect_and_shutdown() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (signal, mut signal_write) = UnixStream::pair().unwrap();
+        assert!(!session_cancelled(server.as_raw_fd(), signal.as_raw_fd()));
+        drop(client);
+        assert!(session_cancelled(server.as_raw_fd(), signal.as_raw_fd()));
+        let (_client, server) = UnixStream::pair().unwrap();
+        signal_write.write_all(b"x").unwrap();
+        assert!(session_cancelled(server.as_raw_fd(), signal.as_raw_fd()));
+    }
 
     #[test]
     fn deploy_responses_deliver_coalesced_progress_and_final_result() {

@@ -56,6 +56,22 @@ Deployment memakai strategi replace: image baru di-pull sebelum container lama d
 
 Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. RustDock tidak mengubah container asing yang namanya bertabrakan. Deployment menolak konfigurasi untuk fitur yang belum didukung: blue-green, rollback otomatis, route, watch, vault, stress, dan logs.
 
+## Lifecycle aplikasi
+
+Gunakan nilai `app.name` sebagai nama aplikasi:
+
+```sh
+rustdock logs my-app
+rustdock logs my-app --tail 20 --follow
+rustdock restart my-app
+rustdock stop my-app
+rustdock remove my-app
+```
+
+`logs` menampilkan 100 baris terakhir secara default; `--tail 0 --follow` hanya mengikuti log baru. `Ctrl+C` menghentikan pembacaan log, bukan container. Sesi `--follow` mengikuti container yang ada saat command dimulai; jalankan ulang setelah redeploy untuk mengikuti container baru.
+
+`stop` menghentikan container tanpa menghapusnya; `restart` juga dapat menjalankan container yang sudah berhenti. `remove` menolak container yang masih berjalan: hentikan dahulu. Penghapusan tidak menghapus image atau volume, tetapi **data di writable layer container akan hilang**. Command ini menerima `--runtime-dir PATH` untuk memilih daemon.
+
 ## Daemon
 
 Jalankan daemon di background, periksa status, dan hentikan:
