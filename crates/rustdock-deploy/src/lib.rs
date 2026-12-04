@@ -2,8 +2,10 @@ use rustdock_config::Deployment;
 use serde_json::Value;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::process::Command;
+use std::io::{self, Read};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 type Result<T, E = Box<dyn Error + Send + Sync>> = std::result::Result<T, E>;
 
@@ -36,6 +38,66 @@ impl Docker {
         Ok(String::from_utf8(output.stdout)?)
     }
 
+    fn pull(&self, image: &str, progress: &mut dyn FnMut(&str)) -> Result<()> {
+        let mut child = Command::new(&self.executable)
+            .args(["pull", image])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let readers: Vec<_> = [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)]
+            .into_iter()
+            .enumerate()
+            .map(|(stream, mut reader)| {
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    loop {
+                        let mut buf = vec![0; 4096];
+                        match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.truncate(n);
+                                if tx.send((stream, Ok(buf))).is_err() { break; }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(err) => { let _ = tx.send((stream, Err(err))); break; }
+                        }
+                    }
+                })
+            })
+            .collect();
+        drop(tx);
+        let mut pending = [Vec::new(), Vec::new()];
+        let mut details = [String::new(), String::new()];
+        let mut read_error = None;
+        for (stream, data) in rx {
+            match data {
+                Ok(data) => {
+                    pending[stream].extend_from_slice(&data);
+                    emit_utf8(&mut pending[stream], false, &mut details[stream], progress);
+                }
+                Err(err) => read_error = Some(err),
+            }
+        }
+        for stream in 0..2 {
+            emit_utf8(&mut pending[stream], true, &mut details[stream], progress);
+        }
+        for reader in readers {
+            if reader.join().is_err() && read_error.is_none() {
+                read_error = Some(io::Error::other("docker pull output reader panicked"));
+            }
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            let detail = if details[1].trim().is_empty() { &details[0] } else { &details[1] };
+            return Err(io::Error::other(format!("docker pull {image} failed ({status}): {}", detail.trim())).into());
+        }
+        if let Some(err) = read_error { return Err(err.into()); }
+        Ok(())
+    }
+
     fn containers(&self, managed_only: bool) -> Result<Vec<Value>> {
         let mut args = vec!["ps", "-a"];
         if managed_only {
@@ -51,10 +113,12 @@ impl Docker {
         Ok(serde_json::from_str(&output)?)
     }
 
-    fn deploy(&self, spec: &Deployment) -> Result<String> {
+    fn deploy(&self, spec: &Deployment, progress: &mut dyn FnMut(&str)) -> Result<String> {
         // Pull before changing a running deployment, including when the image is already cached.
-        self.command(["pull", &spec.image])?;
+        progress("Pulling image...\n");
+        self.pull(&spec.image, progress)?;
         let name = format!("rustdock-{}", spec.name);
+        progress("Checking existing containers for replacement...\n");
         let containers = self.containers(false)?;
         let mut removed = false;
         for container in &containers {
@@ -68,6 +132,7 @@ impl Docker {
             if labels[OWNER_LABEL].as_str() != Some(OWNER) || labels[APP_LABEL].as_str() != Some(&spec.name) {
                 return Err(io::Error::other(format!("container name {name} is already in use by a different container")).into());
             }
+            progress("Stopping and removing the previous container...\n");
             self.command(["rm", "-f", id])?;
             removed = true;
         }
@@ -83,12 +148,14 @@ impl Docker {
             args.extend(["--cpus".into(), cpu.to_string()]);
         }
         args.push(spec.image.clone());
-        let start = || -> Result<String> {
+        let mut start = || -> Result<String> {
+            progress("Starting the new container...\n");
             let id = self.command(&args)?;
             let id = id.trim();
             if id.is_empty() {
                 return Err(io::Error::other("docker run returned an empty container ID").into());
             }
+            progress("Verifying the new container is running...\n");
             let inspected = self.inspect(id)?;
             match inspected["State"]["Running"].as_bool() {
                 Some(true) => Ok(format!("Deployed {} ({id})", spec.name)),
@@ -115,13 +182,56 @@ impl Docker {
     }
 }
 
+// Keep incomplete UTF-8 sequences between reads, but never retain the whole output.
+fn emit_utf8(pending: &mut Vec<u8>, eof: bool, detail: &mut String, progress: &mut dyn FnMut(&str)) {
+    let mut consumed = 0;
+    while consumed < pending.len() {
+        match std::str::from_utf8(&pending[consumed..]) {
+            Ok(text) => {
+                record_progress(text, detail, progress);
+                consumed = pending.len();
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    let text = std::str::from_utf8(&pending[consumed..consumed + valid]).unwrap();
+                    record_progress(text, detail, progress);
+                    consumed += valid;
+                }
+                match err.error_len() {
+                    Some(len) => {
+                        record_progress("\u{fffd}", detail, progress);
+                        consumed += len;
+                    }
+                    None if eof => {
+                        record_progress("\u{fffd}", detail, progress);
+                        consumed = pending.len();
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    pending.drain(..consumed);
+}
+
+fn record_progress(text: &str, detail: &mut String, progress: &mut dyn FnMut(&str)) {
+    progress(text);
+    detail.push_str(text);
+    if detail.len() > 8192 {
+        let mut start = detail.len() - 8192;
+        while !detail.is_char_boundary(start) { start += 1; }
+        detail.drain(..start);
+    }
+}
+
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value[name].as_str().ok_or_else(|| io::Error::other(format!("docker output missing {name}")).into())
 }
 
 /// Pull and deploy an application, replacing only its RustDock-owned container.
-pub fn deploy(spec: &Deployment) -> Result<String> {
-    Docker::new().deploy(spec)
+pub fn deploy(spec: &Deployment, progress: &mut dyn FnMut(&str)) -> Result<String> {
+    Docker::new().deploy(spec, progress)
 }
 
 /// List RustDock-owned containers, including stopped containers.
@@ -165,7 +275,7 @@ inspect) if [ "$4" = old ]; then echo '{"Config":{"Labels":{"rustdock.owner":"ru
 run) echo new ;;
 *) exit 1 ;;
 esac"#);
-        assert!(fake.docker.deploy(&spec()).unwrap().contains("new"));
+        assert!(fake.docker.deploy(&spec(), &mut |_| {}).unwrap().contains("new"));
         let calls = fake.calls();
         let lines: Vec<_> = calls.lines().collect();
         assert_eq!(lines[0], "pull image:latest");
@@ -184,7 +294,7 @@ ps) echo '{"ID":"foreign","Names":"rustdock-app"}' ;;
 inspect) echo '{"Config":{"Labels":{}}}' ;;
 *) exit 1 ;;
 esac"#);
-        assert!(fake.docker.deploy(&spec()).unwrap_err().to_string().contains("different container"));
+        assert!(fake.docker.deploy(&spec(), &mut |_| {}).unwrap_err().to_string().contains("different container"));
         assert!(!fake.calls().contains("rm -f"));
     }
 
@@ -196,7 +306,7 @@ ps) echo '{"ID":"old","Names":"rustdock-app"}' ;;
 inspect) if [ "$4" = old ]; then echo '{"Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}}}'; else echo '{"State":{"Running":false}}'; fi ;;
 run) echo new ;;
 esac"#);
-        let error = fake.docker.deploy(&spec()).unwrap_err().to_string();
+        let error = fake.docker.deploy(&spec(), &mut |_| {}).unwrap_err().to_string();
         assert!(error.contains("not running"));
         assert!(error.contains("may be offline"));
     }
@@ -204,9 +314,80 @@ esac"#);
     #[test]
     fn pull_failure_leaves_existing_container_untouched() {
         let fake = Fake::new("echo 'registry unavailable' >&2; exit 1");
-        let error = fake.docker.deploy(&spec()).unwrap_err().to_string();
+        let error = fake.docker.deploy(&spec(), &mut |_| {}).unwrap_err().to_string();
         assert!(error.contains("registry unavailable"));
         assert_eq!(fake.calls().lines().collect::<Vec<_>>(), ["pull image:latest"]);
+    }
+
+    #[test]
+    fn pull_streams_both_pipes_before_exit_without_newlines() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let fake = Fake::new(r#"printf 'stdout-first'
+printf 'stderr-first' >&2
+while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
+printf 'stdout-last'
+printf 'stderr-last' >&2
+exit 7"#);
+        let gate = fake.dir.join("release");
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut chunks = Vec::new();
+            let result = fake.docker.pull("image", &mut |chunk| {
+                tx.send(chunk.to_owned()).unwrap();
+                chunks.push(chunk.to_owned());
+            });
+            (result.unwrap_err().to_string(), chunks)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut early = String::new();
+        while !(early.contains("stdout-first") && early.contains("stderr-first")) {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => early.push_str(&chunk),
+                Err(_) => break,
+            }
+        }
+        fs::write(gate, "").unwrap();
+        let (error, chunks) = worker.join().unwrap();
+        assert!(early.contains("stdout-first") && early.contains("stderr-first"), "{early:?}");
+        assert!(error.contains("stderr-last"), "{error}");
+        let all = chunks.concat();
+        assert!(all.contains("stdout-last"));
+        assert!(all.contains("stderr-last"));
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 4099));
+    }
+
+    #[test]
+    fn pull_drains_large_stdout_and_stderr() {
+        let fake = Fake::new(r#"i=0
+while [ "$i" -lt 10000 ]; do
+    printf 'abcdefghij'
+    printf '0123456789' >&2
+    i=$((i+1))
+done"#);
+        let mut stdout = 0;
+        let mut stderr = 0;
+        fake.docker.pull("image", &mut |chunk| {
+            assert!(chunk.len() <= 4099);
+            stdout += chunk.bytes().filter(|b| *b == b'a').count();
+            stderr += chunk.bytes().filter(|b| *b == b'0').count();
+        }).unwrap();
+        assert_eq!((stdout, stderr), (10000, 10000));
+    }
+
+    #[test]
+    fn utf8_split_across_reads_is_not_lost() {
+        let mut pending = Vec::new();
+        let mut detail = String::new();
+        let mut output = String::new();
+        for bytes in [&b"before\xe2"[..], &b"\x82"[..], &b"\xacafter"[..]] {
+            pending.extend_from_slice(bytes);
+            emit_utf8(&mut pending, false, &mut detail, &mut |s| output.push_str(s));
+        }
+        emit_utf8(&mut pending, true, &mut detail, &mut |s| output.push_str(s));
+        assert_eq!(output, "before€after");
+        assert_eq!(detail, output);
     }
 
     #[test]

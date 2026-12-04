@@ -48,6 +48,8 @@ rustdock ps
 
 Gunakan `rustdock deploy --file PATH` untuk memilih file konfigurasi, dan `--runtime-dir PATH` pada command daemon, deploy, atau ps jika menggunakan runtime directory khusus.
 
+Saat deployment berjalan, CLI menampilkan tahapan dan progres pull Docker secara langsung. Output ini adalah log proses deployment, bukan log aplikasi di dalam container.
+
 `app.port` adalah port TCP container dan juga port host; binding hanya pada `127.0.0.1`, sehingga akses publik memerlukan reverse proxy atau pengaturan jaringan tambahan. `resources.memory` dan `resources.cpu` diterapkan sebagai batas Docker jika disediakan.
 
 Deployment memakai strategi replace: image baru di-pull sebelum container lama diganti, tetapi penggantian menyebabkan downtime. Jika pembuatan atau startup container baru gagal setelah container lama dihapus, aplikasi dapat tetap offline. Status running tidak menjamin aplikasi sehat atau siap menerima trafik.

@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -303,6 +303,70 @@ fn deployment_commands_send_raw_yaml_and_print_daemon_results() {
     let (output, _) = mock_request(&dir.0, &["ps", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Err\":\"docker failed\"}}\n");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("docker failed"));
+}
+
+#[test]
+fn deploy_streams_progress_before_final_response() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("rustdock.yaml"), "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n").unwrap();
+    let listener = UnixListener::bind(dir.0.join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustdock"))
+        .current_dir(&dir.0)
+        .args(["deploy", "--runtime-dir", dir.0.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let (mut stream, _) = loop {
+        match listener.accept() {
+            Ok(connection) => break connection,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "CLI did not connect");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("accept failed: {err}"),
+        }
+    };
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut request = String::new();
+    BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+    stream.write_all(b"{\"version\":1,\"progress\":\"pulling \"}\n{\"version\":1,\"progress\":\"image\"}\n").unwrap();
+
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut progress = [0; 13];
+        stdout.read_exact(&mut progress).unwrap();
+        sender.send(progress).unwrap();
+        let mut remaining = Vec::new();
+        stdout.read_to_end(&mut remaining).unwrap();
+        remaining
+    });
+    let progress = receiver.recv_timeout(WAIT).expect("progress was not flushed before the final response");
+    assert_eq!(&progress, b"pulling image");
+    stream.write_all(b"{\"version\":1,\"result\":{\"Ok\":\" deployed\"}}\n").unwrap();
+    let remaining = reader.join().unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(remaining, b" deployed\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn deploy_reports_error_after_progress_without_duplicates() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("rustdock.yaml"), "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n").unwrap();
+    let runtime = dir.0.to_str().unwrap();
+    let (output, _) = mock_request(
+        &dir.0,
+        &["deploy", "--runtime-dir", runtime],
+        "{\"version\":1,\"progress\":\"pulling image\"}\n{\"version\":1,\"result\":{\"Err\":\"docker failed\"}}\n",
+    );
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"pulling image");
+    assert_eq!(output.stderr, b"Error: docker failed\n");
 }
 
 #[test]

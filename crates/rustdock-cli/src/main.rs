@@ -111,7 +111,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let yaml = std::fs::read_to_string(path)
                 .map_err(|err| format!("Tidak dapat membaca {}: {err}", path.display()))?;
             rustdock_config::deployment_from_str(&yaml)?;
-            print_result(&rustdock_daemon::deploy(runtime_dir, &yaml)?);
+            let mut stdout = std::io::stdout().lock();
+            let mut output_error = None;
+            let result = rustdock_daemon::deploy(runtime_dir, &yaml, &mut |chunk| {
+                if output_error.is_none() {
+                    if let Err(err) = stdout.write_all(chunk.as_bytes()).and_then(|()| stdout.flush()) {
+                        output_error = Some(err);
+                    }
+                }
+            })?;
+            if let Some(err) = output_error {
+                return Err(err.into());
+            }
+            drop(stdout);
+            print_result(&result);
         }
         [command, options @ ..] if command == "ps" => {
             let (_, runtime_dir) = deployment_options(options, false)?;
