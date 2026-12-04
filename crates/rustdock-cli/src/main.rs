@@ -11,8 +11,10 @@ Penggunaan: rustdock <COMMAND>
 Commands:
   init             Membuat rustdock.yaml tanpa menimpa file yang ada
   config validate  Memvalidasi konfigurasi [--file PATH]
-  daemon start     Menjalankan daemon di foreground [--runtime-dir PATH]
+  daemon start     Menjalankan daemon di latar belakang [--foreground] [--runtime-dir PATH]
+  daemon stop      Menghentikan daemon [--runtime-dir PATH]
   daemon status    Memeriksa daemon [--runtime-dir PATH]
+                   Stop menunggu pekerjaan Docker yang sedang berjalan selesai.
   deploy           Deploy aplikasi [--file PATH] [--runtime-dir PATH]
   ps               Menampilkan deployment [--runtime-dir PATH]
 
@@ -97,13 +99,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             validate_file(Path::new(path))?;
         }
-        [daemon, action] if daemon == "daemon" && (action == "start" || action == "status") => {
-            daemon_command(action, None)?;
-        }
-        [daemon, action, option, path]
-            if daemon == "daemon" && (action == "start" || action == "status") && option == "--runtime-dir" =>
+        [daemon, action, options @ ..]
+            if daemon == "daemon" && (action == "start" || action == "stop" || action == "status" || action == "__run") =>
         {
-            daemon_command(action, Some(Path::new(path)))?;
+            let (runtime_dir, foreground) = daemon_options(options, action == "start")?;
+            daemon_command(action, runtime_dir, foreground)?;
         }
         [command, options @ ..] if command == "deploy" => {
             let (file, runtime_dir) = deployment_options(options, true)?;
@@ -149,6 +149,35 @@ fn deployment_options(
     Ok((file, runtime_dir))
 }
 
+fn daemon_options(
+    options: &[OsString],
+    allow_foreground: bool,
+) -> Result<(Option<&Path>, bool), Box<dyn std::error::Error>> {
+    let mut runtime_dir = None;
+    let mut foreground = false;
+    let mut args = options.iter();
+    while let Some(option) = args.next() {
+        if option == "--foreground" && allow_foreground {
+            if foreground {
+                return Err("Opsi --foreground diberikan lebih dari sekali".into());
+            }
+            foreground = true;
+        } else if option == "--runtime-dir" {
+            if runtime_dir.is_some() {
+                return Err("Opsi --runtime-dir diberikan lebih dari sekali".into());
+            }
+            let value = args.next().ok_or("Opsi --runtime-dir memerlukan PATH")?;
+            if value.to_string_lossy().starts_with("--") {
+                return Err("Opsi --runtime-dir memerlukan PATH".into());
+            }
+            runtime_dir = Some(Path::new(value));
+        } else {
+            return Err(format!("Opsi tidak dikenal: {}", option.to_string_lossy()).into());
+        }
+    }
+    Ok((runtime_dir, foreground))
+}
+
 fn print_result(result: &str) {
     print!("{result}");
     if !result.is_empty() && !result.ends_with('\n') {
@@ -156,9 +185,13 @@ fn print_result(result: &str) {
     }
 }
 
-fn daemon_command(action: &OsString, runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
-    if action == "start" {
+fn daemon_command(action: &OsString, runtime_dir: Option<&Path>, foreground: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if action == "__run" || (action == "start" && foreground) {
         rustdock_daemon::start(runtime_dir)?;
+    } else if action == "start" {
+        rustdock_daemon::start_background(runtime_dir)?;
+    } else if action == "stop" {
+        rustdock_daemon::stop(runtime_dir)?;
     } else {
         rustdock_daemon::status(runtime_dir)?;
         println!("Daemon aktif.");

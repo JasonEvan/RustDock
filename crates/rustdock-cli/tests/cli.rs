@@ -53,7 +53,7 @@ fn help_and_version() {
     let help = dir.run(&["--help"]);
     assert_success(&help);
     let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon status") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir"));
+    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon stop") && text.contains("daemon status") && text.contains("--foreground") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir"));
     let version = dir.run(&["--version"]);
     assert_success(&version);
     assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
@@ -104,6 +104,23 @@ fn deploy_and_ps_reject_invalid_arguments_and_missing_files() {
         &["ps", "--runtime-dir"][..],
         &["ps", "unexpected"][..],
         &["deploy", "--file", "missing.yaml"][..],
+    ] {
+        assert_error(&dir.run(args));
+    }
+}
+
+#[test]
+fn daemon_rejects_invalid_options() {
+    let dir = TestDir::new();
+    for args in [
+        &["daemon", "start", "--runtime-dir"][..],
+        &["daemon", "start", "--runtime-dir", "--foreground"][..],
+        &["daemon", "start", "--foreground", "--foreground"][..],
+        &["daemon", "start", "--runtime-dir", "one", "--runtime-dir", "two"][..],
+        &["daemon", "stop", "--foreground"][..],
+        &["daemon", "status", "--foreground"][..],
+        &["daemon", "__run", "--foreground"][..],
+        &["daemon", "start", "--unknown"][..],
     ] {
         assert_error(&dir.run(args));
     }

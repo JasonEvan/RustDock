@@ -88,7 +88,14 @@ fn status(runtime: &Path) -> ExitStatus {
 }
 
 fn start(runtime: &Path) -> Process {
-    let mut daemon = Process::spawn("start", runtime);
+    let mut daemon = Process(Command::new(env!("CARGO_BIN_EXE_rustdock"))
+        .args(["daemon", "start", "--foreground", "--runtime-dir"])
+        .arg(runtime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("cannot spawn rustdock"));
     let deadline = Instant::now() + WAIT;
     loop {
         if status(runtime).success() {
@@ -107,11 +114,57 @@ fn inactive_start_status_and_second_start() {
     assert!(!status(&runtime).success());
     let mut daemon = start(&runtime);
     assert!(status(&runtime).success());
+    assert!(daemon.0.try_wait().unwrap().is_none(), "foreground daemon exited while active");
     assert!(!Process::spawn("start", &runtime).wait(WAIT).success());
     assert!(status(&runtime).success());
     daemon.signal(libc::SIGTERM);
     assert!(daemon.wait(WAIT).success());
     assert!(!status(&runtime).success());
+}
+
+struct Background(PathBuf);
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        let _ = Process::spawn("stop", &self.0).wait(WAIT);
+    }
+}
+
+#[test]
+fn background_start_stop_and_restart() {
+    let dir = TestDir::new();
+    let runtime = dir.0.join("run");
+    let _cleanup = Background(runtime.clone());
+    assert!(!status(&runtime).success());
+    assert!(Process::spawn("start", &runtime).wait(WAIT).success());
+    assert!(status(&runtime).success(), "start returned before the daemon was ready");
+    assert!(!Process::spawn("start", &runtime).wait(WAIT).success());
+    assert!(status(&runtime).success());
+    assert!(Process::spawn("stop", &runtime).wait(WAIT).success());
+    assert!(!status(&runtime).success());
+    assert!(!Process::spawn("stop", &runtime).wait(WAIT).success());
+    assert!(Process::spawn("start", &runtime).wait(WAIT).success());
+    assert!(status(&runtime).success());
+    assert!(Process::spawn("stop", &runtime).wait(WAIT).success());
+    assert!(!status(&runtime).success());
+}
+
+#[test]
+fn background_accepts_relative_runtime_path() {
+    let dir = TestDir::new();
+    let runtime = dir.0.join("run");
+    let _cleanup = Background(runtime.clone());
+    let mut start = Process(Command::new(env!("CARGO_BIN_EXE_rustdock"))
+        .current_dir(&dir.0)
+        .args(["daemon", "start", "--runtime-dir", "run"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("cannot spawn rustdock"));
+    assert!(start.wait(WAIT).success());
+    assert!(status(&runtime).success());
+    assert!(Process::spawn("stop", &runtime).wait(WAIT).success());
 }
 
 #[test]

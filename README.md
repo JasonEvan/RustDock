@@ -38,10 +38,10 @@ Format versi 1 mewajibkan `version`, serta `app.name`, `app.image`, dan `app.por
 Instal dan jalankan Docker Engine dan Docker CLI pada host daemon. User yang menjalankan daemon harus mempunyai akses ke Docker; akses ini memberi hak istimewa besar terhadap host. Autentikasi registry mengikuti konfigurasi Docker user tersebut.
 
 ```sh
-# Terminal pertama
+# Jalankan daemon di background
 rustdock daemon start
 
-# Terminal kedua, di direktori repository
+# Di direktori repository
 rustdock deploy
 rustdock ps
 ```
@@ -56,23 +56,27 @@ Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdoc
 
 ## Daemon
 
-Jalankan daemon di foreground pada satu terminal:
+Jalankan daemon di background, periksa status, dan hentikan:
 
 ```sh
 ./target/release/rustdock daemon start
+./target/release/rustdock daemon status
+./target/release/rustdock daemon stop
 ```
 
-Periksa statusnya dari terminal lain:
+Untuk menjalankan daemon di foreground, misalnya untuk melihat output langsung:
 
 ```sh
-./target/release/rustdock daemon status
+./target/release/rustdock daemon start --foreground
 ```
 
-Hentikan daemon dengan `Ctrl+C` atau sinyal `SIGTERM`. Daemon menggunakan Unix socket lokal dan tidak membuka port jaringan. Daemon belum menjalankan job terjadwal; `rustdock.yaml` di repository dibaca oleh CLI saat `deploy`, bukan otomatis oleh daemon.
+Daemon foreground juga dapat dihentikan dengan `Ctrl+C` atau `SIGTERM`. Daemon menggunakan Unix socket lokal dan tidak membuka port jaringan. Daemon belum menjalankan job terjadwal; `rustdock.yaml` di repository dibaca oleh CLI saat `deploy`, bukan otomatis oleh daemon.
 
-Secara default direktori runtime adalah `$XDG_RUNTIME_DIR/rustdock` bila `XDG_RUNTIME_DIR` tersedia, atau `$HOME/.rustdock/run` jika tidak. Gunakan `--runtime-dir PATH` pada `start` dan `status` untuk memilih direktori lain; kedua command harus menggunakan direktori yang sama. Direktori runtime harus privat dan dimiliki user yang menjalankan daemon. Satu daemon dapat berjalan per direktori runtime.
+Output daemon background ditambahkan ke `daemon.log` di direktori runtime. `stop` meminta shutdown; operasi Docker yang sedang berjalan dapat diselesaikan sebelum daemon benar-benar berhenti. Periksa `daemon status` untuk memastikan proses sudah berhenti.
 
-Daemon belum menyediakan mode background atau integrasi service OS. Dukungan daemon saat ini ditujukan untuk Linux dan macOS.
+Secara default direktori runtime adalah `$XDG_RUNTIME_DIR/rustdock` bila `XDG_RUNTIME_DIR` tersedia, atau `$HOME/.rustdock/run` jika tidak. Gunakan `--runtime-dir PATH` pada `start`, `status`, dan `stop` untuk memilih direktori lain; command harus menggunakan direktori yang sama. Direktori runtime harus privat dan dimiliki user yang menjalankan daemon. Satu daemon dapat berjalan per direktori runtime.
+
+Daemon tidak otomatis dimulai setelah reboot dan tidak memasang service OS. Dukungan daemon saat ini ditujukan untuk Linux dan macOS.
 
 ## Pengembangan
 

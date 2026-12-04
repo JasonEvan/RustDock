@@ -1,4 +1,4 @@
-//! Local foreground daemon and its status client.
+//! Local daemon and its IPC client.
 
 use std::ffi::{CString, OsStr};
 use std::fs::{DirBuilder, File};
@@ -8,13 +8,17 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const SOCKET: &str = "daemon.sock";
 const LOCK: &str = "daemon.lock";
+const LOG: &str = "daemon.log";
+const READY_FD: &str = "RUSTDOCK_DAEMON_READY_FD";
 const VERSION: u8 = 1;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -32,6 +36,7 @@ struct Request {
 #[serde(tag = "type", content = "yaml", rename_all = "snake_case")]
 enum Operation {
     Status,
+    Stop,
     Deploy(String),
     List,
 }
@@ -143,6 +148,23 @@ impl Runtime {
         Ok(file)
     }
 
+    fn log(&self) -> io::Result<File> {
+        let name = CString::new(LOG).expect("constant filename");
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0o600) };
+        if fd == -1 {
+            return Err(context("opening daemon log", io::Error::last_os_error()));
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let stat = stat_fd(fd).map_err(|e| context("checking daemon log", e))?;
+        if !owned(&stat) || stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "daemon log must be a regular, singly linked file owned by the current user"));
+        }
+        if unsafe { libc::fchmod(fd, 0o600) } == -1 {
+            return Err(context("making daemon log private", io::Error::last_os_error()));
+        }
+        Ok(file)
+    }
+
     fn socket_stat(&self) -> io::Result<Option<libc::stat>> {
         let stat = stat_at(self.dir.as_raw_fd(), SOCKET)?;
         if let Some(stat) = &stat {
@@ -184,6 +206,7 @@ impl Drop for SocketGuard<'_> {
 
 struct Signals {
     read: UnixStream,
+    write: UnixStream,
     ids: Vec<signal_hook::SigId>,
 }
 
@@ -192,7 +215,7 @@ impl Signals {
         let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
         write.set_nonblocking(true)?;
-        let mut signals = Self { read, ids: Vec::new() };
+        let mut signals = Self { read, write: write.try_clone()?, ids: Vec::new() };
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let id = signal_hook::low_level::pipe::register(signal, write.try_clone()?)?;
             signals.ids.push(id);
@@ -288,17 +311,19 @@ fn send_json<T: serde::Serialize>(stream: &mut UnixStream, value: &T, signal: Op
     write_message(stream, &message, signal, deadline)
 }
 
-fn handle_client(mut stream: UnixStream, signal: RawFd, deployment: &Mutex<()>) -> io::Result<()> {
+fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream, deployment: &Mutex<()>) -> io::Result<()> {
     stream.set_nonblocking(true)?;
     let deadline = Instant::now() + TIMEOUT;
     let message = read_message(&mut stream, Some(signal), deadline)?;
     let request: Request = serde_json::from_slice(&message)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let stop = request.version == VERSION && matches!(request.operation, Operation::Stop);
     let result = if request.version != VERSION {
         Err(format!("unsupported protocol version: {}", request.version))
     } else {
         match request.operation {
             Operation::Status => Ok(String::new()),
+            Operation::Stop => Ok(String::new()),
             Operation::List => rustdock_deploy::list().map_err(|e| e.to_string()),
             Operation::Deploy(yaml) => match rustdock_config::deployment_from_str(&yaml) {
                 Err(e) => Err(e.to_string()),
@@ -313,10 +338,14 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, deployment: &Mutex<()>) 
             },
         }
     };
-    send_json(&mut stream, &Response { version: VERSION, result }, Some(signal), Instant::now() + TIMEOUT)
+    send_json(&mut stream, &Response { version: VERSION, result }, Some(signal), Instant::now() + TIMEOUT)?;
+    if stop {
+        shutdown.write_all(&[1])?;
+    }
+    Ok(())
 }
 
-fn serve(listener: &UnixListener, signal: RawFd) -> io::Result<()> {
+fn serve(listener: &UnixListener, signal: RawFd, shutdown: &UnixStream) -> io::Result<()> {
     let deployment = Arc::new(Mutex::new(()));
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     let result = loop {
@@ -340,8 +369,12 @@ fn serve(listener: &UnixListener, signal: RawFd) -> io::Result<()> {
         }
         if workers.len() >= MAX_CLIENTS { continue; }
         let deployment = Arc::clone(&deployment);
+        let shutdown = match shutdown.try_clone() {
+            Ok(shutdown) => shutdown,
+            Err(e) => break Err(context("cloning daemon shutdown channel", e)),
+        };
         workers.push(thread::spawn(move || {
-            if let Err(e) = handle_client(stream, signal, &deployment) {
+            if let Err(e) = handle_client(stream, signal, shutdown, &deployment) {
                 if e.kind() != io::ErrorKind::Interrupted {
                     eprintln!("daemon client error: {e}");
                 }
@@ -354,23 +387,93 @@ fn serve(listener: &UnixListener, signal: RawFd) -> io::Result<()> {
     result
 }
 
-/// Run the daemon in the foreground until SIGINT or SIGTERM.
+/// Run the daemon in the foreground until stopped or sent SIGINT or SIGTERM.
 pub fn start(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = Runtime::open(runtime_dir, true)?;
-    let _lock = runtime.lock()?;
-    let signals = Signals::new().map_err(|e| context("installing signal handlers", e))?;
-    if runtime.socket_stat()?.is_some() {
-        runtime.remove_socket().map_err(|e| context("removing stale daemon socket", e))?;
+    let mut ready = match std::env::var_os(READY_FD) {
+        Some(value) => {
+            // This descriptor is passed only to the internal daemon child.
+            unsafe { std::env::remove_var(READY_FD) };
+            let fd: RawFd = value.to_string_lossy().parse()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid daemon readiness descriptor"))?;
+            if fd < 3 { return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid daemon readiness descriptor").into()); }
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                return Err(context("securing daemon readiness descriptor", io::Error::last_os_error()).into());
+            }
+            Some(unsafe { UnixStream::from_raw_fd(fd) })
+        }
+        None => None,
+    };
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = Runtime::open(runtime_dir, true)?;
+        let _lock = runtime.lock()?;
+        let signals = Signals::new().map_err(|e| context("installing signal handlers", e))?;
+        if runtime.socket_stat()?.is_some() {
+            runtime.remove_socket().map_err(|e| context("removing stale daemon socket", e))?;
+        }
+        let listener = UnixListener::bind(runtime.path.join(SOCKET))
+            .map_err(|e| context("binding daemon socket", e))?;
+        let stat = runtime.socket_stat()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bound daemon socket disappeared"))?;
+        let _socket = SocketGuard { runtime: &runtime, dev: stat.st_dev, ino: stat.st_ino };
+        listener.set_nonblocking(true)?;
+        if let Some(mut channel) = ready.take() {
+            channel.write_all(b"{\"version\":1,\"result\":{\"Ok\":\"\"}}\n")
+                .map_err(|e| context("reporting daemon readiness", e))?;
+        }
+        println!("RustDock daemon started");
+        let result = serve(&listener, signals.read.as_raw_fd(), &signals.write);
+        println!("RustDock daemon stopped");
+        result.map_err(Into::into)
+    })();
+    if let (Some(mut channel), Err(err)) = (ready, &result) {
+        let response = Response { version: VERSION, result: Err(err.to_string()) };
+        if let Ok(mut message) = serde_json::to_vec(&response) {
+            message.push(b'\n');
+            let _ = channel.write_all(&message);
+        }
     }
-    let listener = UnixListener::bind(runtime.path.join(SOCKET))
-        .map_err(|e| context("binding daemon socket", e))?;
-    let stat = runtime.socket_stat()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "bound daemon socket disappeared"))?;
-    let _socket = SocketGuard { runtime: &runtime, dev: stat.st_dev, ino: stat.st_ino };
-    listener.set_nonblocking(true)?;
-    println!("RustDock daemon started");
-    let result = serve(&listener, signals.read.as_raw_fd());
-    println!("RustDock daemon stopped");
-    result.map_err(Into::into)
+    result
+}
+
+/// Start a detached daemon and wait for this child to acquire the lock and bind its socket.
+pub fn start_background(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::open(runtime_dir, true)?;
+    let log = runtime.log()?;
+    let (mut parent, child_channel) = UnixStream::pair()?;
+    parent.set_nonblocking(true)?;
+    let fd = child_channel.as_raw_fd();
+    let mut command = Command::new(std::env::current_exe().map_err(|e| context("locating daemon executable", e))?);
+    command.args(["daemon", "__run"]);
+    if let Some(path) = runtime_dir {
+        command.arg("--runtime-dir").arg(path);
+    }
+    command.env(READY_FD, fd.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 { return Err(io::Error::last_os_error()); }
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 { return Err(io::Error::last_os_error()); }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|e| context("spawning daemon", e))?;
+    drop(child_channel);
+    let outcome = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let message = read_message(&mut parent, None, Instant::now() + TIMEOUT)
+            .map_err(|e| context("waiting for daemon startup", e))?;
+        let response: Response = serde_json::from_slice(&message)?;
+        if response.version != VERSION {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid daemon startup response").into());
+        }
+        response.result.map(|_| ()).map_err(|e| io::Error::other(e).into())
+    })();
+    if outcome.is_err() {
+        // The Child handle identifies our unreaped child, never a PID from a file.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    outcome
 }
 
 fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
@@ -431,6 +534,11 @@ pub fn status(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Erro
     request(runtime_dir, Operation::Status, TIMEOUT).map(|_| ())
 }
 
+/// Request shutdown. Active Docker operations may finish before the daemon exits.
+pub fn stop(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    request(runtime_dir, Operation::Stop, TIMEOUT).map(|_| ())
+}
+
 /// Submit a YAML deployment to the daemon.
 pub fn deploy(runtime_dir: Option<&Path>, yaml: &str) -> Result<String, Box<dyn std::error::Error>> {
     request(runtime_dir, Operation::Deploy(yaml.to_owned()), DEPLOY_TIMEOUT)
@@ -449,7 +557,8 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         let (signal, _signal_write) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
-        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), &Mutex::new(())));
+        let (_shutdown_read, shutdown) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), shutdown, &Mutex::new(())));
         send_json(&mut client, &request, None, Instant::now() + TIMEOUT).unwrap();
         let bytes = read_message(&mut client, None, Instant::now() + TIMEOUT).unwrap();
         worker.join().unwrap().unwrap();
@@ -475,11 +584,28 @@ mod tests {
     fn stalled_client_does_not_block_status() {
         let (_stalled_client, stalled_server) = UnixStream::pair().unwrap();
         let (signal, mut signal_write) = UnixStream::pair().unwrap();
-        let worker = thread::spawn(move || handle_client(stalled_server, signal.as_raw_fd(), &Mutex::new(())));
+        let (_shutdown_read, shutdown) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || handle_client(stalled_server, signal.as_raw_fd(), shutdown, &Mutex::new(())));
         let response = exchange(Request { version: VERSION, operation: Operation::Status });
         assert!(response.result.is_ok());
         signal_write.write_all(b"x").unwrap();
         assert_eq!(worker.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn stop_replies_before_requesting_shutdown() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (signal, _signal_write) = UnixStream::pair().unwrap();
+        let (mut shutdown, shutdown_writer) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        shutdown.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), shutdown_writer, &Mutex::new(())));
+        send_json(&mut client, &Request { version: VERSION, operation: Operation::Stop }, None, Instant::now() + TIMEOUT).unwrap();
+        let response: Response = serde_json::from_slice(&read_message(&mut client, None, Instant::now() + TIMEOUT).unwrap()).unwrap();
+        assert!(response.result.is_ok());
+        worker.join().unwrap().unwrap();
+        let mut byte = [0];
+        assert_eq!(shutdown.read(&mut byte).unwrap(), 1);
     }
 
     #[test]
