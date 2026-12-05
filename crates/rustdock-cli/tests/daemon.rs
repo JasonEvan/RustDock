@@ -303,6 +303,11 @@ fn deployment_commands_send_raw_yaml_and_print_daemon_results() {
         assert_eq!(request["operation"]["type"], "deploy");
         assert_eq!(request["operation"]["yaml"], yaml);
     }
+    let routed_yaml = format!("{yaml}route:\n  domain: api.example.com\n  tls: automatic\n");
+    fs::write(dir.0.join("rustdock.yaml"), &routed_yaml).unwrap();
+    let (output, request) = mock_request(&dir.0, &["deploy", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Ok\":\"deployed\"}}\n");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(request["operation"]["yaml"], routed_yaml);
     let (output, request) = mock_request(&dir.0, &["ps", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Ok\":\"app running\"}}\n");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "app running");
@@ -444,6 +449,23 @@ fn lifecycle_and_logs_requests_and_errors() {
     assert!(!output.status.success());
     assert_eq!(output.stdout, b"x");
     assert!(String::from_utf8_lossy(&output.stderr).contains("docker failed"));
+}
+
+#[test]
+fn route_status_requests_and_errors() {
+    let dir = TestDir::new();
+    let runtime = dir.0.to_str().unwrap();
+    let args = ["route", "status", "app", "--runtime-dir", runtime];
+    let (output, request) = mock_request(&dir.0, &args, "{\"version\":1,\"result\":{\"Ok\":\"route configured\"}}\n");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"route configured\n");
+    assert_eq!(request["version"], 1);
+    assert_eq!(request["operation"]["type"], "route_status");
+    assert_eq!(request["operation"]["yaml"]["name"], "app");
+
+    let (output, _) = mock_request(&dir.0, &args, "{\"version\":1,\"result\":{\"Err\":\"route unavailable\"}}\n");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("route unavailable"));
 }
 
 #[test]

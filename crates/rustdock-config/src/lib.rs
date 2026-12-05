@@ -18,6 +18,7 @@ struct Config {
     app: App,
     resources: Option<Resources>,
     deploy: Option<Deploy>,
+    #[serde(default, deserialize_with = "deserialize_route")]
     route: Option<Route>,
     watch: Option<Watch>,
     vault: Option<Vault>,
@@ -37,6 +38,10 @@ struct Deploy { strategy: Option<String>, rollback: Option<String> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route { domain: Option<String>, tls: Option<String> }
+fn deserialize_route<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Route>, D::Error> {
+    Route::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Watch { interval: Option<String>, alerts: Option<Alerts> }
@@ -61,6 +66,7 @@ pub struct Deployment {
     pub port: u16,
     pub memory: Option<String>,
     pub cpu: Option<f64>,
+    pub route: Option<String>,
 }
 
 // Convert a decimal quantity exactly, rejecting fractional bytes and overflow.
@@ -108,7 +114,7 @@ pub fn validate_app_name(name: &str) -> Result<(), Box<dyn Error>> {
 pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
     let value: serde_yaml::Value = serde_yaml::from_str(text)?;
     if let Some(root) = value.as_mapping() {
-        for section in ["route", "watch", "vault", "stress", "logs"] {
+        for section in ["watch", "vault", "stress", "logs"] {
             if root.contains_key(&serde_yaml::Value::String(section.into())) {
                 return Err(Box::new(invalid(section, "is not supported for deployment")));
             }
@@ -137,7 +143,7 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
             return Err(Box::new(invalid("resources.cpu", "must be representable as a positive signed 64-bit number of nano CPUs")));
         }
     }
-    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu })
+    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()) })
 }
 
 fn invalid(field: &str, expected: &str) -> ConfigError {
@@ -146,6 +152,20 @@ fn invalid(field: &str, expected: &str) -> ConfigError {
 
 fn nonempty(value: &str, field: &str) -> Result<(), ConfigError> {
     if value.trim().is_empty() { Err(invalid(field, "must not be empty")) } else { Ok(()) }
+}
+
+fn validate_domain(domain: &str) -> Result<(), ConfigError> {
+    let valid = domain.len() <= 253
+        && domain.is_ascii()
+        && domain.parse::<std::net::IpAddr>().is_err()
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+    if valid { Ok(()) } else { Err(invalid("route.domain", "must be an ASCII fully qualified domain name, not an IP address")) }
 }
 
 // Quantity syntax is a positive decimal number immediately followed by a unit.
@@ -212,8 +232,9 @@ impl Config {
             if d.rollback.as_deref().is_some_and(|v| v != "automatic") { return Err(invalid("deploy.rollback", "must be automatic")); }
         }
         if let Some(r) = &self.route {
-            if let Some(v) = &r.domain { nonempty(v, "route.domain")?; }
-            if r.tls.as_deref().is_some_and(|v| v != "automatic") { return Err(invalid("route.tls", "must be automatic")); }
+            let domain = r.domain.as_deref().ok_or_else(|| invalid("route.domain", "is required"))?;
+            validate_domain(domain)?;
+            if r.tls.as_deref() != Some("automatic") { return Err(invalid("route.tls", "must be automatic")); }
         }
         if let Some(w) = &self.watch {
             if let Some(v) = &w.interval { duration(v, "watch.interval")?; }
@@ -248,7 +269,7 @@ mod tests {
     const MINIMAL: &str = "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n";
     #[test]
     fn deployment_rejects_unsupported_sections_even_when_empty_or_null() {
-        for section in ["route", "watch", "vault", "stress", "logs"] {
+        for section in ["watch", "vault", "stress", "logs"] {
             for value in ["{}", "null"] {
                 assert!(deployment_from_str(&format!("{MINIMAL}{section}: {value}\n")).is_err(), "{section}: {value}");
             }
@@ -259,6 +280,26 @@ mod tests {
             }
         }
         assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{}}\n")).is_ok());
+    }
+
+    #[test]
+    fn deployment_validates_and_normalizes_routes() {
+        let route = |domain: &str| format!("{MINIMAL}route:\n  domain: '{domain}'\n  tls: automatic\n");
+        assert_eq!(deployment_from_str(&route("API.Example.COM")).unwrap().route.as_deref(), Some("api.example.com"));
+        assert!(deployment_from_str(MINIMAL).unwrap().route.is_none());
+        for domain in ["", "localhost", "127.0.0.1", "::1", "*.example.com", "https://example.com", "example.com:443", "example.com/path", "é.example.com", ".example.com", "example.com.", "a..com", "-a.example", "a-.example", "a b.example"] {
+            assert!(deployment_from_str(&route(domain)).is_err(), "{domain}");
+        }
+        let label63 = "a".repeat(63);
+        let label64 = "a".repeat(64);
+        let max_domain = format!("{label63}.{label63}.{label63}.{}", "a".repeat(61));
+        assert_eq!(max_domain.len(), 253);
+        assert!(deployment_from_str(&route(&max_domain)).is_ok());
+        assert!(deployment_from_str(&route(&format!("{max_domain}a"))).is_err());
+        assert!(deployment_from_str(&route(&format!("{label64}.example"))).is_err());
+        for section in ["null", "{}", "{domain: null, tls: automatic}", "{domain: example.com}", "{domain: example.com, tls: null}", "{domain: example.com, tls: ''}", "{domain: example.com, tls: manual}", "{tls: automatic}", "{domain: example.com, tls: automatic, extra: x}"] {
+            assert!(deployment_from_str(&format!("{MINIMAL}route: {section}\n")).is_err(), "{section}");
+        }
     }
 
     #[test]

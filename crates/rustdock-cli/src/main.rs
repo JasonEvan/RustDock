@@ -4,28 +4,36 @@ use std::io::Write;
 use std::path::Path;
 
 const HELP: &str = "\
-RustDock — konfigurasi aplikasi lokal
+RustDock — platform deployment aplikasi
 
-Penggunaan: rustdock <COMMAND>
+Penggunaan:
+  rustdock <PERINTAH> [OPSI]
 
-Commands:
-  init             Membuat rustdock.yaml tanpa menimpa file yang ada
-  config validate  Memvalidasi konfigurasi [--file PATH]
-  daemon start     Menjalankan daemon di latar belakang [--foreground] [--runtime-dir PATH]
-  daemon stop      Menghentikan daemon [--runtime-dir PATH]
-  daemon status    Memeriksa daemon [--runtime-dir PATH]
-                   Stop menunggu pekerjaan Docker yang sedang berjalan selesai.
-  deploy           Deploy aplikasi [--file PATH] [--runtime-dir PATH]
-  ps               Menampilkan deployment [--runtime-dir PATH]
-  logs <app>       Menampilkan log [--follow] [--tail N] [--runtime-dir PATH] (default 100)
-  restart <app>    Memulai ulang aplikasi [--runtime-dir PATH]
-  stop <app>       Menghentikan aplikasi [--runtime-dir PATH]
-  remove <app>     Menghapus container dan writable layer [--runtime-dir PATH];
-                   image dan volume tidak dihapus.
+Perintah:
+  init                 Buat rustdock.yaml
+  config validate      Validasi konfigurasi [--file PATH]
+  deploy               Deploy aplikasi [--file PATH]
+  ps                   Tampilkan status aplikasi
+  logs <app>           Tampilkan log aplikasi [--follow] [--tail N]
+  restart <app>        Mulai ulang aplikasi
+  stop <app>           Hentikan aplikasi
+  remove <app>         Hapus container aplikasi yang sudah berhenti
+  route status <app>   Tampilkan status route aplikasi
+  daemon start         Jalankan daemon [--foreground]
+  daemon stop          Minta daemon berhenti
+  daemon status        Periksa status daemon
 
 Opsi:
-  -h, --help       Menampilkan bantuan
-  -V, --version    Menampilkan versi
+  -h, --help           Tampilkan bantuan
+  -V, --version        Tampilkan versi
+  --runtime-dir PATH   Pilih direktori runtime daemon
+
+Catatan:
+  --runtime-dir berlaku untuk daemon, deploy, ps, logs, restart, stop,
+  remove, dan route status. Gunakan direktori yang sama dengan daemon.
+  logs menampilkan 100 baris terakhir secara default.
+  remove menghapus writable layer; image dan volume tidak dihapus.
+  Daemon dapat menunggu operasi Docker selesai sebelum berhenti.
 ";
 
 const TEMPLATE: &str = "\
@@ -44,16 +52,16 @@ app:
 #   memory: 512mb
 #   cpu: 0.5
 
+# Domain aplikasi dan TLS otomatis melalui Caddy.
+# route:
+#   domain: api.example.com
+#   tls: automatic
+
 # Fitur berikut belum dijalankan oleh deployment dan tidak didukung.
 # Strategi deployment dan cara rollback saat deployment gagal.
 # deploy:
 #   strategy: blue-green
 #   rollback: automatic
-
-# Domain aplikasi dan pengaturan TLS.
-# route:
-#   domain: api.example.com
-#   tls: automatic
 
 # Interval pemantauan dan ambang alert penggunaan CPU dan memory.
 # watch:
@@ -134,6 +142,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [command, options @ ..] if command == "ps" => {
             let (_, runtime_dir) = deployment_options(options, false)?;
             print_result(&rustdock_daemon::list(runtime_dir)?);
+        }
+        [route, action, name, options @ ..] if route == "route" && action == "status" => {
+            let name = name.to_str().ok_or("Nama aplikasi harus berupa UTF-8")?;
+            rustdock_config::validate_app_name(name)?;
+            let (runtime_dir, _, _) = lifecycle_options(options, false)?;
+            print_result(&rustdock_daemon::route_status(runtime_dir, name)?);
         }
         [command, name, options @ ..] if command == "logs" || command == "restart" || command == "stop" || command == "remove" => {
             let name = name.to_str().ok_or("Nama aplikasi harus berupa UTF-8")?;

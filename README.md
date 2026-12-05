@@ -54,7 +54,34 @@ Saat deployment berjalan, CLI menampilkan tahapan dan progres pull Docker secara
 
 Deployment memakai strategi replace: image baru di-pull sebelum container lama diganti, tetapi penggantian menyebabkan downtime. Jika pembuatan atau startup container baru gagal setelah container lama dihapus, aplikasi dapat tetap offline. Status running tidak menjamin aplikasi sehat atau siap menerima trafik.
 
-Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. RustDock tidak mengubah container asing yang namanya bertabrakan. Deployment menolak konfigurasi untuk fitur yang belum didukung: blue-green, rollback otomatis, route, watch, vault, stress, dan logs.
+Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti blue-green, rollback otomatis, watch, vault, stress, dan logs.
+
+## Routing HTTPS dengan Caddy
+
+Routing memerlukan **instance Caddy khusus RustDock** di host, bukan instance yang sedang melayani konfigurasi lain. Instal Caddy secara terpisah dan jalankan sebagai user yang sama dengan daemon RustDock. Siapkan direktori state privat dan konfigurasi bootstrap JSON:
+
+```sh
+mkdir -p "$HOME/.local/share/rustdock"
+chmod 700 "$HOME/.local/share/rustdock"
+printf '{"admin":{"listen":"unix/%s/.local/share/rustdock/caddy-admin.sock"}}\n' "$HOME" > "$HOME/.local/share/rustdock/caddy-bootstrap.json"
+caddy run --config "$HOME/.local/share/rustdock/caddy-bootstrap.json"
+```
+
+Contoh tersebut menjalankan Caddy di foreground. Untuk penggunaan permanen, administrator perlu mengatur service OS khusus dengan user, direktori HOME, dan izin yang sesuai. Caddy memerlukan izin bind port 80/443; pada Linux hal ini biasanya diatur melalui service dan `CAP_NET_BIND_SERVICE`. Jangan menjalankan daemon RustDock sebagai root hanya untuk membuka port.
+
+Admin API pada Unix socket dapat mengubah seluruh konfigurasi Caddy. Direktori dan socket harus privat; jangan mengeksposnya ke jaringan. RustDock menyimpan state dan data Caddy di `$HOME/.local/share/rustdock`. `RUSTDOCK_STATE_DIR` dapat memilih direktori state absolut lain, dan `RUSTDOCK_CADDY_ADMIN_SOCKET` memilih path socket absolut lain; parent socket harus privat dan dimiliki user yang sama. Gunakan environment yang sama saat menjalankan daemon dan menyiapkan Caddy. Backup direktori state secara aman karena berisi private key sertifikat.
+
+Tambahkan route pada `rustdock.yaml`:
+
+```yaml
+route:
+  domain: api.example.com
+  tls: automatic
+```
+
+DNS domain harus mengarah ke VPS, port 80 dan 443 TCP harus tersedia dan dapat diakses, serta Caddy harus dapat mengakses CA. Jika ada record IPv6, pastikan juga dapat dijangkau. Domain wildcard belum didukung. Periksa konfigurasi melalui `rustdock route status <app>`. Route diterima Caddy **tidak menjamin sertifikat sudah diterbitkan atau HTTPS sudah dapat diakses**; periksa log Caddy untuk masalah DNS, firewall, atau sertifikat.
+
+Satu domain hanya boleh dimiliki satu aplikasi. `stop` dan `restart` mempertahankan route; `remove` melepaskannya. Jika deployment berhasil tetapi update route gagal, container baru bisa tetap berjalan. Route sebelumnya tetap dipertahankan bila perubahan ditolak.
 
 ## Lifecycle aplikasi
 

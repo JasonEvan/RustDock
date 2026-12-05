@@ -53,7 +53,7 @@ fn help_and_version() {
     let help = dir.run(&["--help"]);
     assert_success(&help);
     let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon stop") && text.contains("daemon status") && text.contains("--foreground") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir"));
+    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon stop") && text.contains("daemon status") && text.contains("--foreground") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir") && text.contains("route status <app>"));
     let version = dir.run(&["--version"]);
     assert_success(&version);
     assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
@@ -69,6 +69,11 @@ fn init_creates_valid_file_without_overwriting() {
         assert!(template.contains(&format!("# {section}:")));
     }
     assert_success(&dir.run(&["config", "validate"]));
+    assert!(template.contains("#   domain: api.example.com\n#   tls: automatic"));
+    let with_route = template.replace("# route:\n#   domain: api.example.com\n#   tls: automatic", "route:\n  domain: api.example.com\n  tls: automatic");
+    fs::write(&path, &with_route).unwrap();
+    assert_success(&dir.run(&["config", "validate"]));
+    rustdock_config::deployment_from_str(&with_route).unwrap();
     fs::write(&path, "konten pengguna\n").unwrap();
     assert_error(&dir.run(&["init"]));
     assert_eq!(fs::read_to_string(path).unwrap(), "konten pengguna\n");
@@ -145,6 +150,24 @@ fn lifecycle_commands_reject_invalid_arguments() {
         &["restart", "app", "--follow"][..],
         &["stop", "app", "--tail", "0"][..],
         &["remove", "app", "--unknown"][..],
+    ] {
+        assert_error(&dir.run(args));
+    }
+}
+
+#[test]
+fn route_status_rejects_invalid_arguments() {
+    let dir = TestDir::new();
+    for args in [
+        &["route"][..],
+        &["route", "status"][..],
+        &["route", "unknown", "app"][..],
+        &["route", "status", "bad/name"][..],
+        &["route", "status", "app", "--runtime-dir"][..],
+        &["route", "status", "app", "--runtime-dir", "--follow"][..],
+        &["route", "status", "app", "--runtime-dir", "one", "--runtime-dir", "two"][..],
+        &["route", "status", "app", "--follow"][..],
+        &["route", "status", "app", "extra"][..],
     ] {
         assert_error(&dir.run(args));
     }

@@ -107,6 +107,7 @@ dependencies = [
  "libc",
  "rustdock-config",
  "rustdock-deploy",
+ "rustdock-route",
  "serde",
  "serde_json",
  "signal-hook",
@@ -132,6 +133,11 @@ version = "0.1.0"
 [[package]]
 name = "rustdock-route"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "rustdock-stress"

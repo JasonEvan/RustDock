@@ -376,7 +376,7 @@ mod tests {
         fn calls(&self) -> String { fs::read_to_string(self.dir.join("args")).unwrap() }
     }
     impl Drop for Fake { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); } }
-    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5) } }
+    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None } }
 
     #[test]
     fn deploy_pulls_then_replaces_owned_container_and_checks_running() {
