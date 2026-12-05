@@ -239,6 +239,111 @@ impl Docker {
         Ok((id.to_owned(), inspected))
     }
 
+    fn slot(&self, app: &str, suffix: &str) -> Result<Option<(String, Value)>> {
+        rustdock_config::validate_app_name(app).map_err(|err| io::Error::other(err.to_string()))?;
+        let name = format!("rustdock-{app}{suffix}");
+        let containers = self.containers(false)?;
+        let mut matches = containers.iter().filter(|c| c["Names"].as_str().is_some_and(|names| names.split(',').any(|n| n == name)));
+        let Some(container) = matches.next() else { return Ok(None) };
+        if matches.next().is_some() { return Err(io::Error::other(format!("multiple containers named {name}")).into()); }
+        let id = field(container, "ID")?;
+        if id.is_empty() || id.starts_with('-') { return Err(io::Error::other("invalid container ID").into()); }
+        let inspected = self.inspect(id)?;
+        let labels = &inspected["Config"]["Labels"];
+        if inspected["Id"].as_str() != Some(id) || labels[OWNER_LABEL].as_str() != Some(OWNER) || labels[APP_LABEL].as_str() != Some(app) {
+            return Err(io::Error::other(format!("container {name} is not owned by RustDock for app {app}")).into());
+        }
+        Ok(Some((id.to_owned(), inspected)))
+    }
+
+    fn metadata(&self, app: &str, inspected: &Value) -> Result<Deployment> {
+        let labels = &inspected["Config"]["Labels"];
+        let legacy_port = || -> Option<&str> {
+            let bindings = inspected["HostConfig"]["PortBindings"].as_object()?;
+            if bindings.len() != 1 { return None; }
+            let binding = bindings.values().next()?.as_array()?;
+            if binding.len() != 1 || binding[0]["HostIp"].as_str()? != "127.0.0.1" { return None; }
+            binding[0]["HostPort"].as_str()
+        };
+        let port = labels[PORT_LABEL].as_str().or_else(legacy_port).ok_or_else(|| io::Error::other("previous container missing port metadata"))?
+            .parse::<u16>().map_err(|_| io::Error::other("invalid previous container port"))?;
+        if port == 0 { return Err(io::Error::other("invalid previous container port").into()); }
+        let healthcheck = labels[HEALTHCHECK_LABEL].as_str().map(serde_json::from_str).transpose()?;
+        Ok(Deployment {
+            name: app.to_owned(), image: inspected["Image"].as_str().unwrap_or("").to_owned(),
+            port, memory: None, cpu: None, route: None, environment: BTreeMap::new(),
+            volumes: Vec::new(), healthcheck,
+        })
+    }
+
+    fn previous(&self, app: &str) -> Result<Deployment> {
+        let (_, inspected) = self.slot(app, "-previous")?.ok_or_else(|| io::Error::other("no previous deployment available"))?;
+        self.metadata(app, &inspected)
+    }
+
+    fn rollback(&self, app: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> {
+        let previous = self.slot(app, "-previous")?.ok_or_else(|| io::Error::other("no previous deployment available"))?;
+        let metadata = self.metadata(app, &previous.1)?;
+        let Some(active) = self.slot(app, "")? else { return self.recover(app, progress) };
+        if self.slot(app, "-old")?.is_some() || self.slot(app, "-failed")?.is_some() || self.slot(app, "-swap")?.is_some() {
+            return Err(io::Error::other("unfinished deployment requires recovery").into());
+        }
+        progress("Switching to previous container...\n");
+        match active.1["State"]["Running"].as_bool() {
+            Some(true) => { self.command(["stop", &active.0])?; }
+            Some(false) => {}
+            None => return Err(io::Error::other("missing running state").into()),
+        }
+        self.command(["rename", &active.0, &format!("rustdock-{app}-swap")])?;
+        self.command(["rename", &previous.0, &format!("rustdock-{app}")])?;
+        self.command(["start", &previous.0])?;
+        Ok(metadata)
+    }
+
+    fn recover(&self, app: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> {
+        let previous = self.slot(app, "-previous")?.ok_or_else(|| io::Error::other("no previous deployment available for recovery"))?;
+        let metadata = self.metadata(app, &previous.1)?;
+        let active = self.slot(app, "")?;
+        let old = self.slot(app, "-old")?;
+        if self.slot(app, "-failed")?.is_some() || self.slot(app, "-swap")?.is_some() {
+            return Err(io::Error::other("unfinished recovery or rollback").into());
+        }
+        progress("Restoring previous container...\n");
+        if let Some((id, inspected)) = active {
+            match inspected["State"]["Running"].as_bool() {
+                Some(true) => { self.command(["stop", &id])?; }
+                Some(false) => {}
+                None => return Err(io::Error::other("missing running state").into()),
+            }
+            self.command(["rename", &id, &format!("rustdock-{app}-failed")])?;
+        }
+        self.command(["rename", &previous.0, &format!("rustdock-{app}")])?;
+        self.command(["start", &previous.0])?;
+        if let Some((id, _)) = old { self.command(["rename", &id, &format!("rustdock-{app}-previous")])?; }
+        Ok(metadata)
+    }
+
+    fn commit(&self, app: &str) -> Result<()> {
+        let swap = self.slot(app, "-swap")?;
+        let old = self.slot(app, "-old")?;
+        let failed = self.slot(app, "-failed")?;
+        let previous = self.slot(app, "-previous")?;
+        if swap.is_some() && (old.is_some() || previous.is_some() || failed.is_some()) {
+            return Err(io::Error::other("ambiguous pending transaction").into());
+        }
+        for (_, inspected) in [&swap, &old, &failed].into_iter().flatten() {
+            if inspected["State"]["Running"].as_bool() != Some(false) {
+                return Err(io::Error::other("retained container is not stopped").into());
+            }
+        }
+        if let Some((id, _)) = swap {
+            self.command(["rename", &id, &format!("rustdock-{app}-previous")])?;
+        }
+        if let Some((id, _)) = old { self.command(["rm", &id])?; }
+        if let Some((id, _)) = failed { self.command(["rm", &id])?; }
+        Ok(())
+    }
+
     fn lifecycle(&self, action: &str, name: &str) -> Result<String> {
         if !matches!(action, "stop" | "restart" | "remove") {
             return Err(io::Error::other(format!("unknown lifecycle action {action}")).into());
@@ -249,7 +354,19 @@ impl Docker {
         match action {
             "stop" if !running => return Ok(format!("Stopped {name}")),
             "remove" if running => return Err(io::Error::other(format!("container {name} is running; stop it before removing")).into()),
-            "remove" => { self.command(["rm", &id])?; }
+            "remove" => {
+                let mut retained = Vec::new();
+                for suffix in ["-previous", "-old", "-swap", "-failed"] {
+                    if let Some((retained_id, state)) = self.slot(name, suffix)? {
+                        if state["State"]["Running"].as_bool() != Some(false) {
+                            return Err(io::Error::other("retained container is not stopped").into());
+                        }
+                        retained.push(retained_id);
+                    }
+                }
+                self.command(["rm", &id])?;
+                for retained_id in retained { self.command(["rm", &retained_id])?; }
+            }
             _ => { self.command([action, &id])?; }
         }
         Ok(format!("{} {name}", match action { "stop" => "Stopped", "restart" => "Restarted", _ => "Removed" }))
@@ -345,32 +462,29 @@ impl Docker {
         self.prepare_volumes(spec)?;
         let name = format!("rustdock-{}", spec.name);
         progress("Checking existing containers for replacement...\n");
-        let containers = self.containers(false)?;
-        let mut removed = false;
-        for container in &containers {
-            let names = field(container, "Names")?;
-            if !names.split(',').any(|candidate| candidate == name) {
-                continue;
-            }
-            let id = field(container, "ID")?;
-            let inspected = self.inspect(id)?;
-            let labels = &inspected["Config"]["Labels"];
-            if labels[OWNER_LABEL].as_str() != Some(OWNER) || labels[APP_LABEL].as_str() != Some(&spec.name) {
-                return Err(io::Error::other(format!("container name {name} is already in use by a different container")).into());
-            }
-            progress("Stopping and removing the previous container...\n");
-            self.command(["rm", "-f", id])?;
-            removed = true;
+        let active = self.slot(&spec.name, "")?;
+        let previous = self.slot(&spec.name, "-previous")?;
+        if self.slot(&spec.name, "-old")?.is_some() || self.slot(&spec.name, "-swap")?.is_some() || self.slot(&spec.name, "-failed")?.is_some() {
+            return Err(io::Error::other("unfinished deployment requires recovery").into());
+        }
+        if active.is_none() && previous.is_some() { return Err(io::Error::other("active container missing; recovery required").into()); }
+        if let Some((id, _)) = previous {
+            self.command(["rename", &id, &format!("rustdock-{}-old", spec.name)])?;
+        }
+        if let Some((id, inspected)) = active {
+            let running = inspected["State"]["Running"].as_bool().ok_or_else(|| io::Error::other("missing running state"))?;
+            if running { self.command(["stop", &id])?; }
+            self.command(["rename", &id, &format!("rustdock-{}-previous", spec.name)])?;
         }
 
         let mut args = vec!["run".to_owned(), "-d".into(), "--name".into(), name,
             "--label".into(), format!("{OWNER_LABEL}={OWNER}"),
             "--label".into(), format!("{APP_LABEL}={}", spec.name),
+            "--label".into(), format!("{PORT_LABEL}={}", spec.port),
             "-p".into(), format!("127.0.0.1:{0}:{0}", spec.port)];
         if let Some(healthcheck) = &spec.healthcheck {
             args.extend([
                 "--label".into(), format!("{HEALTHCHECK_LABEL}={}", serde_json::to_string(healthcheck)?),
-                "--label".into(), format!("{PORT_LABEL}={}", spec.port),
             ]);
         }
         if let Some(memory) = &spec.memory {
@@ -407,26 +521,20 @@ impl Docker {
                 None => Err(io::Error::other(format!("docker inspect did not report running state for {id}")).into()),
             }
         };
-        start().map_err(|err| {
-            if removed {
-                io::Error::other(format!("{err}; previous container was removed and the application may be offline")).into()
-            } else {
-                err
-            }
-        })
+        start()
     }
 
     fn list(&self) -> Result<String> {
-        let containers = self.containers(true)?;
         let mut output = String::from("NAME\tIMAGE\tSTATUS\tPORTS\n");
-        for container in &containers {
-            output.push_str(&format!("{}\t{}\t{}\t{}\n", field(container, "Names")?, field(container, "Image")?, field(container, "Status")?, field(container, "Ports")?));
+        for container in self.list_info()? {
+            output.push_str(&format!("rustdock-{}\t{}\t{}\t{}\n", container.name, container.image, container.status, container.ports));
         }
         Ok(output)
     }
 
     fn list_info(&self) -> Result<Vec<ContainerInfo>> {
-        self.containers(true)?.iter().map(|container| {
+        self.containers(true)?.iter().filter_map(|container| {
+            let result = (|| -> Result<Option<ContainerInfo>> {
             let id = field(container, "ID")?;
             if id.is_empty() || id.starts_with('-') {
                 return Err(io::Error::other("docker output contains an invalid container ID").into());
@@ -442,10 +550,18 @@ impl Docker {
             let name = labels[APP_LABEL].as_str()
                 .ok_or_else(|| io::Error::other("docker inspect missing app label"))?;
             rustdock_config::validate_app_name(name).map_err(|_| io::Error::other("docker inspect contains an invalid app label"))?;
+            if !field(container, "Names")?.split(',').any(|candidate| candidate == format!("rustdock-{name}")) {
+                return Ok(None);
+            }
             let running = inspected["State"]["Running"].as_bool()
                 .ok_or_else(|| io::Error::other("docker inspect missing running state"))?;
             let (healthcheck, port) = match (labels.get(HEALTHCHECK_LABEL), labels.get(PORT_LABEL)) {
                 (None, None) => (None, None),
+                (None, Some(port)) => {
+                    let port: u16 = port.as_str().ok_or_else(|| io::Error::other("invalid port metadata"))?.parse()?;
+                    if port == 0 { return Err(io::Error::other("invalid port metadata").into()); }
+                    (None, Some(port))
+                }
                 (Some(health), Some(port)) => {
                     let invalid = || io::Error::other("docker inspect contains invalid healthcheck metadata");
                     let health: rustdock_config::HealthCheck = serde_json::from_str(health.as_str().ok_or_else(invalid)?)
@@ -467,13 +583,15 @@ impl Docker {
                 }
                 _ => return Err(io::Error::other("docker inspect contains incomplete healthcheck metadata").into()),
             };
-            Ok(ContainerInfo {
+            Ok(Some(ContainerInfo {
                 name: name.to_owned(),
                 image: field(container, "Image")?.to_owned(),
                 status: field(container, "Status")?.to_owned(),
                 ports: field(container, "Ports")?.to_owned(),
                 running, port, healthcheck,
-            })
+            }))
+            })();
+            match result { Ok(Some(info)) => Some(Ok(info)), Ok(None) => None, Err(err) => Some(Err(err)) }
         }).collect()
     }
 
@@ -536,6 +654,27 @@ pub fn deploy(spec: &Deployment, environment: &BTreeMap<String, String>, progres
     Docker::new().deploy(spec, environment, progress)
 }
 
+/// Return the previous deployment's non-secret health metadata.
+pub fn previous(name: &str) -> Result<Deployment> { Docker::new().previous(name) }
+
+/// Inspect the active container's immutable Docker ID, if present.
+pub fn active_id(name: &str) -> Result<Option<String>> { Ok(Docker::new().slot(name, "")?.map(|(id, _)| id)) }
+
+/// Inspect the previous container's immutable Docker ID, if present.
+pub fn previous_id(name: &str) -> Result<Option<String>> { Ok(Docker::new().slot(name, "-previous")?.map(|(id, _)| id)) }
+
+/// Whether an owned previous container exists.
+pub fn rollback_available(name: &str) -> Result<bool> { Ok(Docker::new().slot(name, "-previous")?.is_some()) }
+
+/// Start the previous container, retaining the displaced active container until commit.
+pub fn rollback(name: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> { Docker::new().rollback(name, progress) }
+
+/// Recover a failed deployment while retaining its failed container.
+pub fn recover(name: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> { Docker::new().recover(name, progress) }
+
+/// Finalize a healthy deployment or rollback.
+pub fn commit(name: &str) -> Result<()> { Docker::new().commit(name) }
+
 /// Check that existing named volumes belong to this deployment before pulling.
 pub fn preflight(spec: &Deployment) -> Result<()> {
     Docker::new().preflight(spec)
@@ -594,6 +733,48 @@ mod tests {
     fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None } }
 
     #[test]
+    fn previous_metadata_uses_legacy_port_without_exposing_environment() {
+        let docker = Docker::new();
+        let inspected = serde_json::json!({
+            "Image": "sha256:123",
+            "Config": { "Labels": {}, "Env": ["SECRET=hidden"] },
+            "HostConfig": { "PortBindings": { "8080/tcp": [{"HostIp":"127.0.0.1", "HostPort":"8080"}] } }
+        });
+        let metadata = docker.metadata("app", &inspected).unwrap();
+        assert_eq!(metadata.port, 8080);
+        assert!(metadata.environment.is_empty());
+        assert!(metadata.healthcheck.is_none());
+    }
+
+    #[test]
+    fn foreign_previous_container_blocks_deployment_without_removing_it() {
+        let fake = Fake::new(r#"case "$1" in
+pull) ;;
+ps) echo '{"ID":"foreign","Names":"rustdock-app-previous"}' ;;
+inspect) echo '{"Id":"foreign","Config":{"Labels":{"rustdock.owner":"someone-else","rustdock.app":"app"}}}' ;;
+esac"#);
+        assert!(fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).is_err());
+        assert!(!fake.calls().lines().any(|line| line.starts_with("rm ") || line.starts_with("rename ")));
+    }
+
+    #[test]
+    fn rollback_does_not_remove_the_displaced_container() {
+        let fake = Fake::new(r#"case "$1" in
+ps) printf '%s\n' '{"ID":"active","Names":"rustdock-app"}' '{"ID":"previous","Names":"rustdock-app-previous"}' ;;
+inspect) case "$4" in
+active) echo '{"Id":"active","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":true}}' ;;
+previous) echo '{"Id":"previous","Image":"sha256:old","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app","rustdock.port":"8080"}},"State":{"Running":false}}' ;;
+esac ;;
+esac"#);
+        let restored = fake.docker.rollback("app", &mut |_| {}).unwrap();
+        assert_eq!(restored.port, 8080);
+        let calls = fake.calls();
+        assert!(calls.contains("rename active rustdock-app-swap"));
+        assert!(calls.contains("rename previous rustdock-app"));
+        assert!(!calls.lines().any(|line| line.starts_with("rm ")));
+    }
+
+    #[test]
     fn deploy_labels_only_configured_healthchecks() {
         let fake = Fake::new(r#"case "$1" in
 pull|ps) ;;
@@ -640,7 +821,6 @@ esac"#);
     #[test]
     fn list_info_rejects_incomplete_or_malformed_health_metadata() {
         for metadata in [
-            r#""rustdock.port":"8080""#,
             r#""rustdock.healthcheck":"secret-invalid""#,
             r#""rustdock.port":"8080","rustdock.healthcheck":"secret-invalid""#,
             r#""rustdock.port":"0","rustdock.healthcheck":"{\"path\":\"/health\",\"interval_ms\":2000,\"timeout_ms\":1000,\"retries\":15}""#,
@@ -773,21 +953,19 @@ esac"#);
     #[test]
     fn deploy_pulls_then_replaces_owned_container_and_checks_running() {
         let fake = Fake::new(r#"case "$1" in
-pull|rm) ;;
+pull|stop|rename) ;;
 ps) echo '{"ID":"old","Names":"rustdock-app"}' ;;
-inspect) if [ "$4" = old ]; then echo '{"Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}}}'; else echo '{"State":{"Running":true}}'; fi ;;
+inspect) if [ "$4" = old ]; then echo '{"Id":"old","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":true}}'; else echo '{"State":{"Running":true}}'; fi ;;
 run) echo new ;;
 *) exit 1 ;;
 esac"#);
         assert!(fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap().contains("new"));
         let calls = fake.calls();
-        let lines: Vec<_> = calls.lines().collect();
-        assert_eq!(lines[0], "pull image:latest");
-        assert!(lines[1].starts_with("ps -a"));
-        assert_eq!(lines[2], "inspect --format {{json .}} old");
-        assert_eq!(lines[3], "rm -f old");
-        assert!(lines[4].contains("-p 127.0.0.1:8080:8080 --memory 128m --cpus 0.5 image:latest"));
-        assert_eq!(lines[5], "inspect --format {{json .}} new");
+        assert!(calls.contains("stop old"));
+        assert!(calls.contains("rename old rustdock-app-previous"));
+        assert!(!calls.lines().any(|line| line.starts_with("rm ")));
+        assert!(calls.contains("-p 127.0.0.1:8080:8080 --memory 128m --cpus 0.5 image:latest"));
+        assert!(calls.contains("inspect --format {{json .}} new"));
     }
 
     #[test]
@@ -798,21 +976,21 @@ ps) echo '{"ID":"foreign","Names":"rustdock-app"}' ;;
 inspect) echo '{"Config":{"Labels":{}}}' ;;
 *) exit 1 ;;
 esac"#);
-        assert!(fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap_err().to_string().contains("different container"));
+        assert!(fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap_err().to_string().contains("not owned"));
         assert!(!fake.calls().contains("rm -f"));
     }
 
     #[test]
     fn reports_offline_if_replacement_does_not_start() {
         let fake = Fake::new(r#"case "$1" in
-pull|rm) ;;
+pull|stop|rename) ;;
 ps) echo '{"ID":"old","Names":"rustdock-app"}' ;;
-inspect) if [ "$4" = old ]; then echo '{"Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}}}'; else echo '{"State":{"Running":false}}'; fi ;;
+inspect) if [ "$4" = old ]; then echo '{"Id":"old","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":true}}'; else echo '{"State":{"Running":false}}'; fi ;;
 run) echo new ;;
 esac"#);
         let error = fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap_err().to_string();
         assert!(error.contains("not running"));
-        assert!(error.contains("may be offline"));
+        assert!(fake.calls().contains("rename old rustdock-app-previous"));
     }
 
     #[test]
@@ -896,7 +1074,10 @@ done"#);
 
     #[test]
     fn list_includes_stopped_containers() {
-        let fake = Fake::new(r#"echo '{"Names":"rustdock-app","Image":"image:latest","Status":"Exited (1) 2 minutes ago","Ports":""}'"#);
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"abc","Names":"rustdock-app","Image":"image:latest","Status":"Exited (1) 2 minutes ago","Ports":""}' ;;
+inspect) echo '{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":false}}' ;;
+esac"#);
         let output = fake.docker.list().unwrap();
         assert!(output.contains("rustdock-app\timage:latest\tExited (1)"));
         assert!(fake.calls().contains("ps -a --filter label=rustdock.owner=rustdock"));

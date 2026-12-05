@@ -416,6 +416,71 @@ fn deploy_reports_error_after_progress_without_duplicates() {
 }
 
 #[test]
+fn rollback_streams_progress_before_final_response() {
+    let dir = TestDir::new();
+    let listener = UnixListener::bind(dir.0.join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rustdock"))
+        .current_dir(&dir.0)
+        .args(["rollback", "app", "--runtime-dir", dir.0.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    let (mut stream, _) = loop {
+        match listener.accept() {
+            Ok(connection) => break connection,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "CLI did not connect");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("accept failed: {err}"),
+        }
+    };
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut request = String::new();
+    BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(request["version"], 1);
+    assert_eq!(request["operation"]["type"], "rollback");
+    assert_eq!(request["operation"]["yaml"]["name"], "app");
+    stream.write_all(b"{\"version\":1,\"progress\":\"restoring \"}\n{\"version\":1,\"progress\":\"app\"}\n").unwrap();
+
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut progress = [0; 13];
+        stdout.read_exact(&mut progress).unwrap();
+        sender.send(progress).unwrap();
+        let mut remaining = Vec::new();
+        stdout.read_to_end(&mut remaining).unwrap();
+        remaining
+    });
+    assert_eq!(&receiver.recv_timeout(WAIT).expect("progress was not flushed before the final response"), b"restoring app");
+    stream.write_all(b"{\"version\":1,\"result\":{\"Ok\":\" done\"}}\n").unwrap();
+    let remaining = reader.join().unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(remaining, b" done\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn rollback_reports_error_after_progress_without_duplicates() {
+    let dir = TestDir::new();
+    let runtime = dir.0.to_str().unwrap();
+    let (output, _) = mock_request(
+        &dir.0,
+        &["rollback", "app", "--runtime-dir", runtime],
+        "{\"version\":1,\"progress\":\"restoring app\"}\n{\"version\":1,\"result\":{\"Err\":\"no previous deployment\"}}\n",
+    );
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, b"restoring app");
+    assert_eq!(output.stderr, b"Error: no previous deployment\n");
+}
+
+#[test]
 fn deploy_rejects_invalid_and_unsupported_yaml_before_contacting_daemon() {
     let dir = TestDir::new();
     let runtime = dir.0.to_str().unwrap();

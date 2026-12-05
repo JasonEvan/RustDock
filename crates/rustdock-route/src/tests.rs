@@ -84,6 +84,30 @@ fn conflict_rejection_and_removal_preserve_routes() {
     assert!(router.status("a").unwrap().contains("No route"));
 }
 #[test]
+fn route_snapshots_follow_committed_changes() {
+    let mut f = Fixture::new();
+    let router = f.router.as_mut().unwrap();
+    assert_eq!(router.domain("a"), None);
+    assert_eq!(router.route("a"), None);
+
+    router.apply("a", Some("one.example.com"), 3000).unwrap();
+    let snapshot = router.route("a");
+    assert_eq!(router.domain("a").as_deref(), Some("one.example.com"));
+    assert_eq!(snapshot.as_ref().map(|(domain, port)| (domain.as_str(), *port)), Some(("one.example.com", 3000)));
+    assert_eq!(router.route("other"), None);
+
+    f.reject.store(true, Ordering::SeqCst);
+    assert!(router.apply("a", Some("two.example.com"), 3001).is_err());
+    assert_eq!(router.route("a"), snapshot);
+    router.apply("a", Some("two.example.com"), 3001).unwrap();
+    assert_eq!(router.route("a"), Some(("two.example.com".to_owned(), 3001)));
+    assert_eq!(snapshot, Some(("one.example.com".to_owned(), 3000)));
+
+    router.remove("a").unwrap();
+    assert_eq!(router.domain("a"), None);
+    assert_eq!(router.route("a"), None);
+}
+#[test]
 fn restores_routes_after_caddy_restarts_with_bootstrap() {
     let mut f = Fixture::new();
     let router = f.router.as_mut().unwrap();

@@ -52,9 +52,21 @@ Saat deployment berjalan, CLI menampilkan tahapan dan progres pull Docker secara
 
 `app.port` adalah port TCP container dan juga port host; binding hanya pada `127.0.0.1`, sehingga akses publik memerlukan reverse proxy atau pengaturan jaringan tambahan. `resources.memory` dan `resources.cpu` diterapkan sebagai batas Docker jika disediakan.
 
-Deployment memakai strategi replace: image baru di-pull sebelum container lama diganti, tetapi penggantian menyebabkan downtime. Jika pembuatan atau startup container baru gagal setelah container lama dihapus, aplikasi dapat tetap offline. Status running tidak menjamin aplikasi sehat atau siap menerima trafik.
+Deployment memakai strategi replace dan menyebabkan downtime. Container sebelumnya yang berhasil disimpan untuk rollback manual; jika deployment baru gagal, aplikasi dapat tetap offline sampai dipulihkan. Status running tidak menjamin aplikasi sehat atau siap menerima trafik.
 
 Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti blue-green, rollback otomatis, watch, vault, stress, dan logs.
+
+## Rollback deployment
+
+```sh
+rustdock rollback <app>
+```
+
+Rollback mengaktifkan container deployment sebelumnya yang disimpan, termasuk image dan environment lamanya, tanpa membaca ulang `.env`. Container aktif dihentikan saat perpindahan, sehingga terjadi downtime. Health check dan route sebelumnya dipulihkan jika tersedia. Belum ada rollback otomatis atau blue-green.
+
+RustDock mempertahankan satu deployment sebelumnya setelah deployment berhasil; rollback belum tersedia pada deployment pertama. Image dan volume tidak dihapus otomatis. **Isi volume dan migrasi database tidak ikut di-rollback**: pastikan aplikasi versi lama kompatibel dengan data saat ini.
+
+Jika deployment, rollback, atau pembaruan route terputus, periksa pesan error dan kondisi container sebelum mengambil tindakan. Jangan menghapus atau mengganti nama container RustDock secara manual tanpa memahami kondisi jurnal; perubahan parsial dapat memerlukan pemeriksaan lebih lanjut.
 
 ## Health check HTTP
 
@@ -148,7 +160,7 @@ rustdock remove my-app
 
 `logs` menampilkan 100 baris terakhir secara default; `--tail 0 --follow` hanya mengikuti log baru. `Ctrl+C` menghentikan pembacaan log, bukan container. Sesi `--follow` mengikuti container yang ada saat command dimulai; jalankan ulang setelah redeploy untuk mengikuti container baru.
 
-`stop` menghentikan container tanpa menghapusnya; `restart` juga dapat menjalankan container yang sudah berhenti. `remove` menolak container yang masih berjalan: hentikan dahulu. Penghapusan tidak menghapus image atau volume, tetapi **data di writable layer container akan hilang**. Command ini menerima `--runtime-dir PATH` untuk memilih daemon.
+`stop` menghentikan container tanpa menghapusnya; `restart` juga dapat menjalankan container yang sudah berhenti. `remove` menolak container yang masih berjalan: hentikan dahulu. Penghapusan juga menghapus container cadangan rollback, tetapi tidak menghapus image atau volume. **Data di writable layer container yang dihapus akan hilang**. Command ini menerima `--runtime-dir PATH` untuk memilih daemon.
 
 ## Daemon
 

@@ -187,6 +187,12 @@ impl Router {
         Ok(current)
     }
     fn load(&self, config: &Value) -> Result<()> { self.request("POST", "/load", &serde_json::to_vec(config)?)?; Ok(()) }
+    pub fn domain(&self, name: &str) -> Option<String> {
+        self.routes.get(name).map(|route| route.domain.clone())
+    }
+    pub fn route(&self, name: &str) -> Option<(String, u16)> {
+        self.routes.get(name).map(|route| (route.domain.clone(), route.port))
+    }
     pub fn preflight(&mut self, name: &str, domain: Option<&str>, _port: u16) -> Result<()> {
         if self.pending_recovery { return Err(error("routing recovery is required; restart the daemon to recover the journal")); }
         if let Some(domain) = domain {

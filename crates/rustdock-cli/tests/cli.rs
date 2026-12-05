@@ -55,6 +55,7 @@ fn help_and_version() {
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon stop") && text.contains("daemon status") && text.contains("--foreground") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir") && text.contains("--env-file") && text.contains("route status <app>"));
     assert!(text.contains("HEALTH"));
+    assert!(text.contains("rollback <app>") && text.contains("environment deployment sebelumnya") && text.contains("isi volume tidak dikembalikan"));
     let version = dir.run(&["--version"]);
     assert_success(&version);
     assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
@@ -220,6 +221,22 @@ fn lifecycle_commands_reject_invalid_arguments() {
         &["restart", "app", "--follow"][..],
         &["stop", "app", "--tail", "0"][..],
         &["remove", "app", "--unknown"][..],
+    ] {
+        assert_error(&dir.run(args));
+    }
+}
+
+#[test]
+fn rollback_rejects_invalid_arguments() {
+    let dir = TestDir::new();
+    for args in [
+        &["rollback"][..],
+        &["rollback", "bad/name"][..],
+        &["rollback", "app", "--runtime-dir"][..],
+        &["rollback", "app", "--runtime-dir", "--follow"][..],
+        &["rollback", "app", "--runtime-dir", "one", "--runtime-dir", "two"][..],
+        &["rollback", "app", "--follow"][..],
+        &["rollback", "app", "extra"][..],
     ] {
         assert_error(&dir.run(args));
     }

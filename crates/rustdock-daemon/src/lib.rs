@@ -1,5 +1,7 @@
 //! Local daemon and its IPC client.
 
+mod state;
+
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{DirBuilder, File};
@@ -40,6 +42,7 @@ enum Operation {
     Status,
     Stop,
     Deploy { yaml: String, dotenv: BTreeMap<String, String> },
+    Rollback { name: String },
     List,
     Lifecycle { action: String, name: String },
     RouteStatus { name: String },
@@ -507,22 +510,29 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                 if session_cancelled(stream.as_raw_fd(), signal) {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "daemon shutdown or client disconnect"));
                 }
-                if action == "remove" {
-                    match router_if_needed(&mut guard, false) {
-                        Err(e) => Err(e),
-                        Ok(router) => match rustdock_deploy::lifecycle(&action, &name) {
-                            Err(e) => Err(e.to_string()),
-                            Ok(result) => match router {
-                                Some(router) => router.remove(&name)
-                                    .map(|()| result)
-                                    .map_err(|e| format!("application removed, but route removal failed: {e}")),
-                                None => Ok(result),
-                            },
-                        },
+                (|| -> Result<String, String> {
+                    rustdock_config::validate_app_name(&name).map_err(|e| e.to_string())?;
+                    let mut state = state::State::open().map_err(|e| e.to_string())?;
+                    if action != "remove" || !state.apps.get(&name).and_then(|a| a.pending.as_ref()).is_some_and(|p| p.operation == "deploy" && p.phase == "failed") {
+                        state.ensure_clean(&name)?;
                     }
-                } else {
-                    rustdock_deploy::lifecycle(&action, &name).map_err(|e| e.to_string())
-                }
+                    if action == "remove" {
+                        let router = router_if_needed(&mut guard, false)?;
+                        let app = state.apps.entry(name.clone()).or_default();
+                        app.pending = Some(state::Pending { operation: "remove".into(), phase: "prepared".into(), target: None, original_id: None });
+                        state.save().map_err(|e| e.to_string())?;
+                        let result = rustdock_deploy::lifecycle(&action, &name).map_err(|e| e.to_string())?;
+                        state.phase(&name, "containers removed")?;
+                        if let Some(router) = router {
+                            router.remove(&name).map_err(|e| format!("application removed, but route removal failed: {e}"))?;
+                        }
+                        state.apps.remove(&name);
+                        state.save().map_err(|e| e.to_string())?;
+                        Ok(result)
+                    } else {
+                        rustdock_deploy::lifecycle(&action, &name).map_err(|e| e.to_string())
+                    }
+                })()
             }
             Operation::RouteStatus { name } => {
                 let mut guard = deployment.lock().unwrap_or_else(|e| e.into_inner());
@@ -571,47 +581,142 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                             remaining = &remaining[end..];
                         }
                     };
-                    let volume_preflight = if spec.volumes.is_empty() {
-                        Ok(())
-                    } else {
-                        rustdock_deploy::preflight(&spec).map_err(|e| e.to_string())
-                    };
-                    match volume_preflight {
-                        Err(e) => Err(e),
-                        Ok(()) => match router_if_needed(&mut guard, spec.route.is_some()) {
-                        Err(e) => Err(e),
-                        Ok(mut router) => {
-                            let preflight = match router.as_deref_mut() {
-                                Some(router) => router.preflight(&spec.name, spec.route.as_deref(), spec.port)
-                                    .map_err(|e| e.to_string()),
-                                None => Ok(()),
-                            };
-                            match preflight {
-                                Err(e) => Err(e),
-                                Ok(()) => {
-                                    let _starting = spec.healthcheck.as_ref().map(|_| StartingGuard::new(starting, &spec.name));
-                                    match rustdock_deploy::deploy(&spec, &environment, &mut progress) {
-                                        Err(e) => Err(e.to_string()),
-                                        Ok(result) => match wait_for_health(&spec, signal, &mut progress) {
-                                            Err(e) => Err(format!("{e}; the new container was retained, the previous container may have been removed, and the application may be offline")),
-                                            Ok(()) => match router {
-                                                Some(router) => router.apply(&spec.name, spec.route.as_deref(), spec.port)
-                                                    .map(|()| match &spec.route {
-                                                        Some(domain) => format!("{result}\nRoute {domain} diterima Caddy; kesiapan sertifikat TLS belum diketahui."),
-                                                        None => result,
-                                                    })
-                                                    .map_err(|e| format!("application deployed, but route update failed: {e}")),
-                                                None => Ok(result),
-                                            },
-                                        },
-                                    }
-                                },
+                    (|| -> Result<String, String> {
+                        if !spec.volumes.is_empty() {
+                            rustdock_deploy::preflight(&spec).map_err(|e| e.to_string())?;
+                        }
+                        let mut state = state::State::open().map_err(|e| e.to_string())?;
+                        state.ensure_clean(&spec.name)?;
+                        let mut router = router_if_needed(&mut guard, spec.route.is_some())?;
+                        if let Some(router) = router.as_deref_mut() {
+                            router.preflight(&spec.name, spec.route.as_deref(), spec.port).map_err(|e| e.to_string())?;
+                        }
+                        let current = router.as_deref().and_then(|r| r.route(&spec.name))
+                            .map(|(domain, port)| state::Route { domain, port });
+                        let target = spec.route.as_ref().map(|domain| state::Route { domain: domain.clone(), port: spec.port });
+                        let original_id = rustdock_deploy::active_id(&spec.name).map_err(|e| e.to_string())?;
+                        let original_previous_id = rustdock_deploy::previous_id(&spec.name).map_err(|e| e.to_string())?;
+                        let app = state.apps.entry(spec.name.clone()).or_default();
+                        app.active = current;
+                        app.pending = Some(state::Pending { operation: "deploy".into(), phase: "prepared".into(), target: target.clone(), original_id: original_id.clone() });
+                        state.save().map_err(|e| e.to_string())?;
+                        state.phase(&spec.name, "deploying")?;
+                        let _starting = spec.healthcheck.as_ref().map(|_| StartingGuard::new(starting, &spec.name));
+                        let result = match rustdock_deploy::deploy(&spec, &environment, &mut progress) {
+                            Ok(result) => result,
+                            Err(e) => {
+                                let previous = rustdock_deploy::previous_id(&spec.name).map_err(|e| format!("{e}; deployment state uncertain"))?;
+                                let active = rustdock_deploy::active_id(&spec.name).map_err(|e| format!("{e}; deployment state uncertain"))?;
+                                if original_id.is_some() && previous == original_id && active != original_id {
+                                    state.phase(&spec.name, "failed")?;
+                                    return Err(format!("{e}; containers preserved; use rollback to recover"));
+                                }
+                                if active == original_id && previous == original_previous_id {
+                                    state.apps.get_mut(&spec.name).unwrap().pending = None;
+                                    state.save().map_err(|e| e.to_string())?;
+                                    return Err(e.to_string());
+                                }
+                                state.phase(&spec.name, "deployment error")?;
+                                return Err(format!("{e}; deployment state is uncertain and containers were preserved; inspect the deployment journal and Docker containers"));
+                            }
+                        };
+                        state.phase(&spec.name, "health check")?;
+                        if let Err(e) = wait_for_health(&spec, signal, &mut progress) {
+                            state.phase(&spec.name, "failed")?;
+                            return Err(if original_id.is_some() {
+                                format!("{e}; containers preserved; use rollback to recover")
+                            } else {
+                                format!("{e}; first deployment retained; no rollback is available. Remove the application or inspect its container")
+                            });
+                        }
+                        state.phase(&spec.name, "routing")?;
+                        if let Some(router) = router {
+                            if let Err(e) = router.apply(&spec.name, spec.route.as_deref(), spec.port) {
+                                state.phase(&spec.name, "failed")?;
+                                return Err(if original_id.is_some() {
+                                    format!("route update failed: {e}; containers preserved; use rollback to recover")
+                                } else {
+                                    format!("route update failed: {e}; first deployment retained; no rollback is available. Remove the application or inspect its container")
+                                });
                             }
                         }
-                        },
-                    }
+                        state.phase(&spec.name, "committing")?;
+                        rustdock_deploy::commit(&spec.name).map_err(|e| format!("commit failed: {e}; containers preserved, inspect deployment journal"))?;
+                        let app = state.apps.get_mut(&spec.name).unwrap();
+                        app.previous = app.active.take();
+                        app.active = target;
+                        app.pending = None;
+                        state.save().map_err(|e| e.to_string())?;
+                        Ok(result)
+                    })()
                     }
                 }
+            },
+            Operation::Rollback { name } => {
+                let mut guard = deployment.lock().unwrap_or_else(|e| e.into_inner());
+                if session_cancelled(stream.as_raw_fd(), signal) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "daemon shutdown or client disconnect"));
+                }
+                let mut connected = true;
+                let mut progress = |text: &str| {
+                    let mut remaining = text;
+                    while connected && !remaining.is_empty() {
+                        let mut end = remaining.len().min(4096);
+                        while !remaining.is_char_boundary(end) { end -= 1; }
+                        let event = Progress { version: VERSION, progress: remaining[..end].to_owned() };
+                        connected = send_json(&mut stream, &event, Some(signal), Instant::now() + TIMEOUT).is_ok();
+                        remaining = &remaining[end..];
+                    }
+                };
+                (|| -> Result<String, String> {
+                    rustdock_config::validate_app_name(&name).map_err(|e| e.to_string())?;
+                    let mut state = state::State::open().map_err(|e| e.to_string())?;
+                    let recovery = match state.apps.get(&name).and_then(|a| a.pending.as_ref()) {
+                        Some(p) if p.operation == "deploy" && matches!(p.phase.as_str(), "failed" | "deploying" | "health check" | "routing" | "deployment error") => {
+                            let previous = rustdock_deploy::previous_id(&name).map_err(|e| e.to_string())?;
+                            let active = rustdock_deploy::active_id(&name).map_err(|e| e.to_string())?;
+                            if p.original_id.is_none() || previous != p.original_id || active == p.original_id {
+                                return Err("deployment identities changed; inspect containers and deployment journal before recovery".into());
+                            }
+                            true
+                        },
+                        Some(_) => { state.ensure_clean(&name)?; false },
+                        None => false,
+                    };
+                    let previous = rustdock_deploy::previous(&name).map_err(|e| e.to_string())?;
+                    let target = state.apps.get(&name).and_then(|app| if recovery { app.active.clone() } else { app.previous.clone() });
+                    let mut router = router_if_needed(&mut guard, target.is_some())?;
+                    if let Some(router) = router.as_deref_mut() {
+                        router.preflight(&name, target.as_ref().map(|r| r.domain.as_str()), target.as_ref().map_or(previous.port, |r| r.port)).map_err(|e| e.to_string())?;
+                    }
+                    let current = router.as_deref().and_then(|r| r.route(&name)).map(|(domain, port)| state::Route { domain, port });
+                    let app = state.apps.entry(name.clone()).or_default();
+                    if !recovery { app.active = current; }
+                    app.pending = Some(state::Pending { operation: if recovery { "recovery" } else { "rollback" }.into(), phase: "prepared".into(), target: target.clone(), original_id: None });
+                    state.save().map_err(|e| e.to_string())?;
+                    state.phase(&name, "swapping containers")?;
+                    let _starting = previous.healthcheck.as_ref().map(|_| StartingGuard::new(starting, &name));
+                    let restored = if recovery {
+                        rustdock_deploy::recover(&name, &mut progress)
+                    } else {
+                        rustdock_deploy::rollback(&name, &mut progress)
+                    }.map_err(|e| format!("{e}; containers preserved, inspect deployment journal"))?;
+                    state.phase(&name, "health check")?;
+                    wait_for_health(&restored, signal, &mut progress).map_err(|e| format!("{e}; containers preserved, inspect deployment journal"))?;
+                    state.phase(&name, "routing")?;
+                    if let Some(router) = router {
+                        router.apply(&name, target.as_ref().map(|r| r.domain.as_str()), target.as_ref().map_or(restored.port, |r| r.port))
+                            .map_err(|e| format!("route update failed: {e}; containers preserved, inspect deployment journal"))?;
+                    }
+                    state.phase(&name, "committing")?;
+                    rustdock_deploy::commit(&name).map_err(|e| format!("commit failed: {e}; inspect deployment journal"))?;
+                    let app = state.apps.get_mut(&name).unwrap();
+                    if !recovery { app.previous = app.active.take(); }
+                    app.active = target;
+                    app.pending = None;
+                    state.save().map_err(|e| e.to_string())?;
+                    Ok(format!("Rolled back {name}"))
+                })()
             },
         }
     };
@@ -687,6 +792,24 @@ pub fn start(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let runtime = Runtime::open(runtime_dir, true)?;
         let _lock = runtime.lock()?;
+        {
+            let state = state::State::open()?;
+            for (name, app) in &state.apps {
+                if let Some(pending) = &app.pending {
+                    let active = rustdock_deploy::active_id(name);
+                    let previous = rustdock_deploy::previous_id(name);
+                    eprintln!("Incomplete {} for {name} at phase {}. Active container ID: {}; previous container ID: {}.",
+                        pending.operation, pending.phase,
+                        active.map(|id| id.unwrap_or_else(|| "absent".into())).unwrap_or_else(|e| format!("unavailable ({e})")),
+                        previous.map(|id| id.unwrap_or_else(|| "absent".into())).unwrap_or_else(|e| format!("unavailable ({e})")));
+                    eprintln!("Containers are preserved. Inspect `docker ps -a --no-trunc`, `docker inspect`, route status, and the deployment journal. Do not delete or rename containers while their state is uncertain.");
+                    if pending.operation == "deploy" && pending.original_id.is_some()
+                        && matches!(pending.phase.as_str(), "failed" | "deploying" | "health check" | "routing" | "deployment error") {
+                        eprintln!("Run `rustdock rollback {name}` to attempt identity-checked recovery.");
+                    }
+                }
+            }
+        }
         let signals = Signals::new().map_err(|e| context("installing signal handlers", e))?;
         let router = if rustdock_route::Router::has_state().map_err(|e| io::Error::other(e.to_string()))? {
             Some(rustdock_route::Router::open().map_err(|e| io::Error::other(e.to_string()))?)
@@ -852,6 +975,11 @@ pub fn stop(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>
 /// Submit a YAML deployment to the daemon.
 pub fn deploy(runtime_dir: Option<&Path>, yaml: &str, dotenv: &BTreeMap<String, String>, progress: &mut dyn FnMut(&str)) -> Result<String, Box<dyn std::error::Error>> {
     request(runtime_dir, Operation::Deploy { yaml: yaml.to_owned(), dotenv: dotenv.clone() }, DEPLOY_TIMEOUT, Some(progress))
+}
+
+/// Restore the last successful deployment.
+pub fn rollback(runtime: Option<&Path>, name: &str, progress: &mut dyn FnMut(&str)) -> Result<String, Box<dyn std::error::Error>> {
+    request(runtime, Operation::Rollback { name: name.to_owned() }, DEPLOY_TIMEOUT, Some(progress))
 }
 
 /// List deployments known to Docker.

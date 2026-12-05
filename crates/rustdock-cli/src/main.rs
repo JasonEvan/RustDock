@@ -13,6 +13,7 @@ Perintah:
   init                 Buat rustdock.yaml
   config validate      Validasi konfigurasi [--file PATH]
   deploy               Deploy aplikasi [--file PATH] [--env-file PATH]
+  rollback <app>       Kembalikan deployment aplikasi sebelumnya [--runtime-dir PATH]
   ps                   Tampilkan status aplikasi dan HEALTH
   logs <app>           Tampilkan log aplikasi [--follow] [--tail N]
   restart <app>        Mulai ulang aplikasi
@@ -29,11 +30,13 @@ Opsi:
   --runtime-dir PATH   Pilih direktori runtime daemon
 
 Catatan:
-  --runtime-dir berlaku untuk daemon, deploy, ps, logs, restart, stop,
-  remove, dan route status. Gunakan direktori yang sama dengan daemon.
+  --runtime-dir berlaku untuk daemon, deploy, rollback, ps, logs, restart,
+  stop, remove, dan route status. Gunakan direktori yang sama dengan daemon.
   logs menampilkan 100 baris terakhir secara default.
   deploy membaca .env di direktori konfigurasi jika tersedia; --env-file
   memilih file lain relatif terhadap direktori kerja.
+  rollback menggunakan image dan environment deployment sebelumnya;
+  isi volume tidak dikembalikan ke keadaan sebelumnya.
   remove menghapus writable layer; image dan volume tidak dihapus.
   Daemon dapat menunggu operasi Docker selesai sebelum berhenti.
 ";
@@ -170,6 +173,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [command, options @ ..] if command == "ps" => {
             let (_, _, runtime_dir) = deployment_options(options, false)?;
             print_result(&rustdock_daemon::list(runtime_dir)?);
+        }
+        [command, name, options @ ..] if command == "rollback" => {
+            let name = name.to_str().ok_or("Nama aplikasi harus berupa UTF-8")?;
+            rustdock_config::validate_app_name(name)?;
+            let (runtime_dir, _, _) = lifecycle_options(options, false)?;
+            let mut stdout = std::io::stdout().lock();
+            let mut output_error = None;
+            let result = rustdock_daemon::rollback(runtime_dir, name, &mut |chunk| {
+                if output_error.is_none() {
+                    if let Err(err) = stdout.write_all(chunk.as_bytes()).and_then(|()| stdout.flush()) {
+                        output_error = Some(err);
+                    }
+                }
+            })?;
+            if let Some(err) = output_error {
+                return Err(err.into());
+            }
+            drop(stdout);
+            print_result(&result);
         }
         [route, action, name, options @ ..] if route == "route" && action == "status" => {
             let name = name.to_str().ok_or("Nama aplikasi harus berupa UTF-8")?;
