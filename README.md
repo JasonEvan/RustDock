@@ -56,6 +56,24 @@ Deployment memakai strategi replace: image baru di-pull sebelum container lama d
 
 Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti blue-green, rollback otomatis, watch, vault, stress, dan logs.
 
+## Health check HTTP
+
+Tambahkan health check opsional di bawah `app`:
+
+```yaml
+  healthcheck:
+    path: /health
+    interval: 2s
+    timeout: 1s
+    retries: 15
+```
+
+Daemon memeriksa `http://127.0.0.1:<app.port><path>`; hanya respons HTTP 2xx yang dianggap sehat, dan redirect tidak diikuti. Tanpa health check, deployment berhasil jika container berjalan. Dengan health check, deployment menunggu probe berhasil sebelum menerapkan route. Jika gagal, container baru tetap ada untuk diperiksa dan aplikasi dapat offline; rollback otomatis belum tersedia.
+
+Nilai di atas adalah default. Interval dan timeout harus positif; interval maksimal 60 detik, timeout maksimal 5 detik, dan retries 1–60. Total batas timeout probe dan jeda adalah `retries × timeout + (retries - 1) × interval`, tidak lebih dari 300 detik; waktu pemeriksaan Docker tidak termasuk dalam perhitungan tersebut.
+
+`rustdock ps` menampilkan kolom health: `starting` selama deploy menunggu, `healthy` atau `unhealthy` dari probe terbaru, `stopped` jika container berhenti, dan `not configured` tanpa health check. Hasil probe bukan jaminan aplikasi akan tetap sehat setelah pemeriksaan.
+
 ## Environment dan volume aplikasi
 
 ```yaml

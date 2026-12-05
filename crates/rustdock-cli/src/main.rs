@@ -13,7 +13,7 @@ Perintah:
   init                 Buat rustdock.yaml
   config validate      Validasi konfigurasi [--file PATH]
   deploy               Deploy aplikasi [--file PATH] [--env-file PATH]
-  ps                   Tampilkan status aplikasi
+  ps                   Tampilkan status aplikasi dan HEALTH
   logs <app>           Tampilkan log aplikasi [--follow] [--tail N]
   restart <app>        Mulai ulang aplikasi
   stop <app>           Hentikan aplikasi
@@ -47,6 +47,15 @@ app:
   name: my-app
   image: example.com/my-app:latest
   port: 3000
+
+  # Opsional: deploy menunggu respons HTTP 2xx tanpa redirect sebelum
+  # menerapkan route. Jika gagal, container tetap ada untuk diperiksa.
+  # Tanpa healthcheck, deploy tidak menunggu kesiapan aplikasi.
+  # healthcheck:
+  #   path: /health
+  #   interval: 2s
+  #   timeout: 1s
+  #   retries: 15
 
   # Variabel literal tersimpan dalam konfigurasi; ini bukan vault untuk rahasia.
   # from_env mengambil nilai dari .env, lalu environment proses daemon.

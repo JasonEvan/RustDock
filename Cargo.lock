@@ -108,6 +108,7 @@ dependencies = [
  "rustdock-config",
  "rustdock-deploy",
  "rustdock-route",
+ "rustdock-watch",
  "serde",
  "serde_json",
  "signal-hook",

@@ -54,6 +54,7 @@ fn help_and_version() {
     assert_success(&help);
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon stop") && text.contains("daemon status") && text.contains("--foreground") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir") && text.contains("--env-file") && text.contains("route status <app>"));
+    assert!(text.contains("HEALTH"));
     let version = dir.run(&["--version"]);
     assert_success(&version);
     assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
@@ -69,6 +70,19 @@ fn init_creates_valid_file_without_overwriting() {
         assert!(template.contains(&format!("# {section}:")));
     }
     assert_success(&dir.run(&["config", "validate"]));
+    assert!(rustdock_config::deployment_from_str(&template).unwrap().healthcheck.is_none());
+    let with_healthcheck = template.replace(
+        "  # healthcheck:\n  #   path: /health\n  #   interval: 2s\n  #   timeout: 1s\n  #   retries: 15",
+        "  healthcheck:\n    path: /health\n    interval: 2s\n    timeout: 1s\n    retries: 15",
+    );
+    assert_ne!(with_healthcheck, template);
+    fs::write(&path, &with_healthcheck).unwrap();
+    assert_success(&dir.run(&["config", "validate"]));
+    let healthcheck = rustdock_config::deployment_from_str(&with_healthcheck).unwrap().healthcheck.unwrap();
+    assert_eq!(healthcheck.path, "/health");
+    assert_eq!(healthcheck.interval_ms, 2_000);
+    assert_eq!(healthcheck.timeout_ms, 1_000);
+    assert_eq!(healthcheck.retries, 15);
     assert!(template.contains("#   domain: api.example.com\n#   tls: automatic"));
     let with_route = template.replace("# route:\n#   domain: api.example.com\n#   tls: automatic", "route:\n  domain: api.example.com\n  tls: automatic");
     fs::write(&path, &with_route).unwrap();

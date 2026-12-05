@@ -18,6 +18,20 @@ const OWNER_LABEL: &str = "rustdock.owner";
 const APP_LABEL: &str = "rustdock.app";
 const OWNER: &str = "rustdock";
 const VOLUME_LABEL: &str = "rustdock.volume";
+const HEALTHCHECK_LABEL: &str = "rustdock.healthcheck";
+const PORT_LABEL: &str = "rustdock.port";
+
+/// Information about an owned application container.
+#[derive(Debug)]
+pub struct ContainerInfo {
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub ports: String,
+    pub running: bool,
+    pub port: Option<u16>,
+    pub healthcheck: Option<rustdock_config::HealthCheck>,
+}
 
 struct EnvFile(PathBuf);
 
@@ -353,6 +367,12 @@ impl Docker {
             "--label".into(), format!("{OWNER_LABEL}={OWNER}"),
             "--label".into(), format!("{APP_LABEL}={}", spec.name),
             "-p".into(), format!("127.0.0.1:{0}:{0}", spec.port)];
+        if let Some(healthcheck) = &spec.healthcheck {
+            args.extend([
+                "--label".into(), format!("{HEALTHCHECK_LABEL}={}", serde_json::to_string(healthcheck)?),
+                "--label".into(), format!("{PORT_LABEL}={}", spec.port),
+            ]);
+        }
         if let Some(memory) = &spec.memory {
             args.extend(["--memory".into(), memory.clone()]);
         }
@@ -403,6 +423,64 @@ impl Docker {
             output.push_str(&format!("{}\t{}\t{}\t{}\n", field(container, "Names")?, field(container, "Image")?, field(container, "Status")?, field(container, "Ports")?));
         }
         Ok(output)
+    }
+
+    fn list_info(&self) -> Result<Vec<ContainerInfo>> {
+        self.containers(true)?.iter().map(|container| {
+            let id = field(container, "ID")?;
+            if id.is_empty() || id.starts_with('-') {
+                return Err(io::Error::other("docker output contains an invalid container ID").into());
+            }
+            let inspected = self.inspect(id)?;
+            if inspected["Id"].as_str() != Some(id) {
+                return Err(io::Error::other("docker inspect returned a different container ID").into());
+            }
+            let labels = &inspected["Config"]["Labels"];
+            if labels[OWNER_LABEL].as_str() != Some(OWNER) {
+                return Err(io::Error::other("docker inspect returned a container not owned by RustDock").into());
+            }
+            let name = labels[APP_LABEL].as_str()
+                .ok_or_else(|| io::Error::other("docker inspect missing app label"))?;
+            rustdock_config::validate_app_name(name).map_err(|_| io::Error::other("docker inspect contains an invalid app label"))?;
+            let running = inspected["State"]["Running"].as_bool()
+                .ok_or_else(|| io::Error::other("docker inspect missing running state"))?;
+            let (healthcheck, port) = match (labels.get(HEALTHCHECK_LABEL), labels.get(PORT_LABEL)) {
+                (None, None) => (None, None),
+                (Some(health), Some(port)) => {
+                    let invalid = || io::Error::other("docker inspect contains invalid healthcheck metadata");
+                    let health: rustdock_config::HealthCheck = serde_json::from_str(health.as_str().ok_or_else(invalid)?)
+                        .map_err(|_| invalid())?;
+                    let port: u16 = port.as_str().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+                    let path = health.path.as_bytes();
+                    let total = u64::from(health.retries).checked_mul(health.timeout_ms)
+                        .and_then(|value| value.checked_add(u64::from(health.retries.saturating_sub(1)).checked_mul(health.interval_ms)?));
+                    if port == 0 || !path.starts_with(b"/")
+                        || path.iter().any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace() || *b == b'#')
+                        || !(1..=60_000).contains(&health.interval_ms)
+                        || !(1..=5_000).contains(&health.timeout_ms)
+                        || !(1..=60).contains(&health.retries)
+                        || total.is_none_or(|value| value > 300_000)
+                    {
+                        return Err(invalid().into());
+                    }
+                    (Some(health), Some(port))
+                }
+                _ => return Err(io::Error::other("docker inspect contains incomplete healthcheck metadata").into()),
+            };
+            Ok(ContainerInfo {
+                name: name.to_owned(),
+                image: field(container, "Image")?.to_owned(),
+                status: field(container, "Status")?.to_owned(),
+                ports: field(container, "Ports")?.to_owned(),
+                running, port, healthcheck,
+            })
+        }).collect()
+    }
+
+    fn is_running(&self, name: &str) -> Result<bool> {
+        let (_, inspected) = self.owned_container(name)?;
+        inspected["State"]["Running"].as_bool()
+            .ok_or_else(|| io::Error::other("docker inspect missing running state").into())
     }
 }
 
@@ -468,6 +546,16 @@ pub fn list() -> Result<String> {
     Docker::new().list()
 }
 
+/// List owned containers with inspected state and optional health configuration.
+pub fn list_info() -> Result<Vec<ContainerInfo>> {
+    Docker::new().list_info()
+}
+
+/// Check the running state of an owned application container.
+pub fn is_running(name: &str) -> Result<bool> {
+    Docker::new().is_running(name)
+}
+
 /// Stop, restart, or remove an owned application container.
 pub fn lifecycle(action: &str, name: &str) -> Result<String> {
     Docker::new().lifecycle(action, name)
@@ -503,7 +591,81 @@ mod tests {
         fn calls(&self) -> String { fs::read_to_string(self.dir.join("args")).unwrap() }
     }
     impl Drop for Fake { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); } }
-    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new() } }
+    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None } }
+
+    #[test]
+    fn deploy_labels_only_configured_healthchecks() {
+        let fake = Fake::new(r#"case "$1" in
+pull|ps) ;;
+run) echo new ;;
+inspect) echo '{"State":{"Running":true}}' ;;
+esac"#);
+        let mut deployment = spec();
+        fake.docker.deploy(&deployment, &BTreeMap::new(), &mut |_| {}).unwrap();
+        assert!(!fake.calls().contains("rustdock.healthcheck="));
+        deployment.healthcheck = Some(rustdock_config::HealthCheck {
+            path: "/health".into(), interval_ms: 2000, timeout_ms: 1000, retries: 15,
+        });
+        fake.docker.deploy(&deployment, &BTreeMap::new(), &mut |_| {}).unwrap();
+        let calls = fake.calls();
+        assert!(calls.contains(r#"rustdock.healthcheck={"path":"/health","interval_ms":2000,"timeout_ms":1000,"retries":15}"#));
+        assert!(calls.contains("rustdock.port=8080"));
+    }
+
+    #[test]
+    fn list_info_reads_configured_and_legacy_stopped_containers() {
+        let fake = Fake::new(r#"case "$1" in
+ps)
+echo '{"ID":"abc","Names":"rustdock-app","Image":"image","Status":"Up","Ports":"8080"}'
+echo '{"ID":"def","Names":"rustdock-old","Image":"old","Status":"Exited","Ports":""}' ;;
+inspect)
+if [ "$4" = abc ]; then
+echo '{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app","rustdock.port":"8080","rustdock.healthcheck":"{\"path\":\"/health\",\"interval_ms\":2000,\"timeout_ms\":1000,\"retries\":15}"}},"State":{"Running":true}}'
+else
+echo '{"Id":"def","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"old"}},"State":{"Running":false}}'
+fi ;;
+esac"#);
+        let info = fake.docker.list_info().unwrap();
+        assert_eq!(info.len(), 2);
+        assert_eq!(info[0].name, "app");
+        assert!(info[0].running);
+        assert_eq!(info[0].port, Some(8080));
+        assert_eq!(info[0].healthcheck.as_ref().unwrap().path, "/health");
+        assert_eq!(info[1].name, "old");
+        assert!(!info[1].running);
+        assert!(info[1].healthcheck.is_none());
+        assert_eq!(info[1].port, None);
+    }
+
+    #[test]
+    fn list_info_rejects_incomplete_or_malformed_health_metadata() {
+        for metadata in [
+            r#""rustdock.port":"8080""#,
+            r#""rustdock.healthcheck":"secret-invalid""#,
+            r#""rustdock.port":"8080","rustdock.healthcheck":"secret-invalid""#,
+            r#""rustdock.port":"0","rustdock.healthcheck":"{\"path\":\"/health\",\"interval_ms\":2000,\"timeout_ms\":1000,\"retries\":15}""#,
+            r#""rustdock.port":"8080","rustdock.healthcheck":"{\"path\":\"/bad#path\",\"interval_ms\":2000,\"timeout_ms\":1000,\"retries\":15}""#,
+        ] {
+            let fake = Fake::new(&format!(r#"case "$1" in
+ps) echo '{{"ID":"abc","Names":"rustdock-app","Image":"image","Status":"Up","Ports":""}}' ;;
+inspect) echo '{{"Id":"abc","Config":{{"Labels":{{"rustdock.owner":"rustdock","rustdock.app":"app",{metadata}}}}},"State":{{"Running":true}}}}' ;;
+esac"#));
+            let error = fake.docker.list_info().unwrap_err().to_string();
+            assert!(error.contains("healthcheck metadata"));
+            assert!(!error.contains("secret-invalid"));
+        }
+    }
+
+    #[test]
+    fn is_running_checks_ownership_and_inspected_state() {
+        for (owner, running, expected) in [("rustdock", true, Some(true)), ("rustdock", false, Some(false)), ("foreign", true, None)] {
+            let fake = Fake::new(&format!(r#"case "$1" in
+ps) echo '{{"ID":"abc","Names":"rustdock-app"}}' ;;
+inspect) echo '{{"Id":"abc","Config":{{"Labels":{{"rustdock.owner":"{owner}","rustdock.app":"app"}}}},"State":{{"Running":{running}}}}}' ;;
+esac"#));
+            assert_eq!(fake.docker.is_running("app").ok(), expected);
+        }
+    }
 
     #[test]
     fn environment_file_is_private_preserves_values_and_is_removed_after_failure() {

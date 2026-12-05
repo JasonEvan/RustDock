@@ -36,6 +36,34 @@ struct App {
     environment: BTreeMap<String, EnvironmentValue>,
     #[serde(default)]
     volumes: Vec<VolumeSpec>,
+    #[serde(default, deserialize_with = "deserialize_healthcheck")]
+    healthcheck: Option<HealthCheckConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HealthCheckConfig {
+    #[serde(default = "default_health_path", deserialize_with = "deserialize_string")]
+    path: String,
+    #[serde(default = "default_health_interval", deserialize_with = "deserialize_string")]
+    interval: String,
+    #[serde(default = "default_health_timeout", deserialize_with = "deserialize_string")]
+    timeout: String,
+    #[serde(default = "default_health_retries")]
+    retries: u32,
+}
+
+fn default_health_path() -> String { "/health".into() }
+fn default_health_interval() -> String { "2s".into() }
+fn default_health_timeout() -> String { "1s".into() }
+fn default_health_retries() -> u32 { 15 }
+
+fn deserialize_healthcheck<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<HealthCheckConfig>, D::Error> {
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    if !value.is_mapping() {
+        return Err(serde::de::Error::custom("healthcheck must be a mapping"));
+    }
+    serde_yaml::from_value(value).map(Some).map_err(serde::de::Error::custom)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -194,6 +222,16 @@ fn resolve_environment_with(spec: &Deployment, dotenv: &BTreeMap<String, String>
     Ok(resolved)
 }
 
+/// HTTP health-check settings, with durations expressed in milliseconds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthCheck {
+    pub path: String,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub retries: u32,
+}
+
 /// The supported deployment settings, with memory expressed as decimal bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deployment {
@@ -207,6 +245,8 @@ pub struct Deployment {
     pub environment: BTreeMap<String, EnvironmentValue>,
     #[serde(default)]
     pub volumes: Vec<VolumeSpec>,
+    #[serde(default)]
+    pub healthcheck: Option<HealthCheck>,
 }
 
 // Convert a decimal quantity exactly, rejecting fractional bytes and overflow.
@@ -283,7 +323,8 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
             return Err(Box::new(invalid("resources.cpu", "must be representable as a positive signed 64-bit number of nano CPUs")));
         }
     }
-    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes })
+    let healthcheck = config.app.healthcheck.as_ref().map(HealthCheckConfig::validated).transpose()?;
+    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes, healthcheck })
 }
 
 fn invalid(field: &str, expected: &str) -> ConfigError {
@@ -306,6 +347,52 @@ fn validate_domain(domain: &str) -> Result<(), ConfigError> {
                 && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         });
     if valid { Ok(()) } else { Err(invalid("route.domain", "must be an ASCII fully qualified domain name, not an IP address")) }
+}
+
+// Convert decimal durations exactly to whole milliseconds without floating-point rounding.
+fn health_duration(value: &str, field: &str, max: u64) -> Result<u64, ConfigError> {
+    let error = || invalid(field, "must be a positive whole number of milliseconds within the allowed limit, using ms, s, or m");
+    let split = value.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let multiplier = match unit { "ms" => 1u64, "s" => 1_000, "m" => 60_000, _ => return Err(error()) };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(error());
+    }
+    let mut millis = 0u64;
+    for digit in whole.bytes() {
+        millis = millis.checked_mul(10).and_then(|n| n.checked_add(u64::from(digit - b'0'))).ok_or_else(error)?;
+    }
+    millis = millis.checked_mul(multiplier).ok_or_else(error)?;
+    let mut carry = 0u64;
+    for digit in fraction.bytes().rev() {
+        let product = u64::from(digit - b'0') * multiplier + carry;
+        if product % 10 != 0 { return Err(error()); }
+        carry = product / 10;
+    }
+    millis = millis.checked_add(carry).ok_or_else(error)?;
+    if millis == 0 || millis > max { return Err(error()); }
+    Ok(millis)
+}
+
+impl HealthCheckConfig {
+    fn validated(&self) -> Result<HealthCheck, ConfigError> {
+        if !self.path.starts_with('/') || !self.path.bytes().all(|b| b.is_ascii() && !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'#') {
+            return Err(invalid("app.healthcheck.path", "must start with / and contain only ASCII characters without whitespace, controls, or #"));
+        }
+        let interval_ms = health_duration(&self.interval, "app.healthcheck.interval", 60_000)?;
+        let timeout_ms = health_duration(&self.timeout, "app.healthcheck.timeout", 5_000)?;
+        if !(1..=60).contains(&self.retries) {
+            return Err(invalid("app.healthcheck.retries", "must be between 1 and 60"));
+        }
+        let retries = u64::from(self.retries);
+        if retries * timeout_ms + (retries - 1) * interval_ms > 300_000 {
+            return Err(invalid("app.healthcheck", "maximum check time must not exceed 300 seconds"));
+        }
+        Ok(HealthCheck { path: self.path.clone(), interval_ms, timeout_ms, retries: self.retries })
+    }
 }
 
 // Quantity syntax is a positive decimal number immediately followed by a unit.
@@ -363,6 +450,7 @@ impl Config {
         nonempty(&self.app.name, "app.name")?;
         nonempty(&self.app.image, "app.image")?;
         if self.app.port == 0 { return Err(invalid("app.port", "must be between 1 and 65535")); }
+        if let Some(healthcheck) = &self.app.healthcheck { healthcheck.validated()?; }
         for (name, value) in &self.app.environment {
             if !environment_name(name) { return Err(invalid("app.environment", "keys must match [A-Za-z_][A-Za-z0-9_]*")); }
             match value {
@@ -431,6 +519,43 @@ pub fn validate_file(path: &Path) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn healthcheck_defaults_and_exact_durations() {
+        let config = |value: &str| format!("version: 1\napp: {{name: app, image: image, port: 1, healthcheck: {value}}}\n");
+        assert!(deployment_from_str(MINIMAL).unwrap().healthcheck.is_none());
+        let health = deployment_from_str(&config("{}")).unwrap().healthcheck.unwrap();
+        assert_eq!((health.path.as_str(), health.interval_ms, health.timeout_ms, health.retries), ("/health", 2000, 1000, 15));
+        let health = deployment_from_str(&config("{path: '/ready?x=1', interval: 0.001s, timeout: .05m, retries: 1}")).unwrap().healthcheck.unwrap();
+        assert_eq!((health.path.as_str(), health.interval_ms, health.timeout_ms, health.retries), ("/ready?x=1", 1, 3000, 1));
+        assert!(deployment_from_str(&config("{interval: 60s, timeout: 5s, retries: 1}")).is_ok());
+        assert!(deployment_from_str(&config("{interval: 1ms, timeout: 5000ms, retries: 60}")).is_err());
+        assert!(deployment_from_str(&config("{interval: 1ms, timeout: 4999ms, retries: 60}")).is_ok());
+        assert!(deployment_from_str(&config("{interval: 60ms, timeout: 4941ms, retries: 60}")).is_ok());
+        assert!(deployment_from_str(&config("{interval: 61ms, timeout: 4941ms, retries: 60}")).is_err());
+    }
+
+    #[test]
+    fn healthcheck_rejects_invalid_values_in_both_entry_points() {
+        let config = |value: &str| format!("version: 1\napp: {{name: app, image: image, port: 1, healthcheck: {value}}}\n");
+        let path = std::env::temp_dir().join(format!("rustdock-health-config-{}-{:?}.yaml", std::process::id(), std::thread::current().id()));
+        for value in [
+            "null", "{path: null}", "{interval: null}", "{timeout: null}", "{retries: null}", "{extra: x}",
+            "{path: ''}", "{path: relative}", "{path: '/a b'}", "{path: '/a#b'}", "{path: '/é'}",
+            "{path: \"/a\\nb\"}", "{path: \"/a\\tb\"}", "{interval: 0ms}", "{interval: 60001ms}",
+            "{interval: 0.1ms}", "{interval: 1h}", "{interval: 999999999999999999999m}",
+            "{timeout: 5001ms}", "{timeout: 0.0001s}", "{retries: 0}", "{retries: 61}",
+            "{interval: 60s, timeout: 5s, retries: 6}",
+        ] {
+            let text = config(value);
+            assert!(deployment_from_str(&text).is_err(), "{value}");
+            fs::write(&path, &text).unwrap();
+            assert!(validate_file(&path).is_err(), "{value}");
+        }
+        fs::write(&path, config("{interval: 1ms, timeout: 4999ms, retries: 60}")).unwrap();
+        assert!(validate_file(&path).is_ok());
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn environment_resolves_without_leaking_values() {
         let text = "version: 1\napp:\n  name: app\n  image: image\n  port: 1\n  environment:\n    EMPTY: ''\n    TEXT: '  secret = value  '\n    REF: {from_env: HOST_REF}\n";
