@@ -301,13 +301,14 @@ fn deployment_commands_send_raw_yaml_and_print_daemon_results() {
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "deployed");
         assert_eq!(request["version"], 1);
         assert_eq!(request["operation"]["type"], "deploy");
-        assert_eq!(request["operation"]["yaml"], yaml);
+        assert_eq!(request["operation"]["yaml"]["yaml"], yaml);
+        assert_eq!(request["operation"]["yaml"]["dotenv"], serde_json::json!({}));
     }
     let routed_yaml = format!("{yaml}route:\n  domain: api.example.com\n  tls: automatic\n");
     fs::write(dir.0.join("rustdock.yaml"), &routed_yaml).unwrap();
     let (output, request) = mock_request(&dir.0, &["deploy", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Ok\":\"deployed\"}}\n");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(request["operation"]["yaml"], routed_yaml);
+    assert_eq!(request["operation"]["yaml"]["yaml"], routed_yaml);
     let (output, request) = mock_request(&dir.0, &["ps", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Ok\":\"app running\"}}\n");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "app running");
@@ -316,6 +317,38 @@ fn deployment_commands_send_raw_yaml_and_print_daemon_results() {
     let (output, _) = mock_request(&dir.0, &["ps", "--runtime-dir", runtime], "{\"version\":1,\"result\":{\"Err\":\"docker failed\"}}\n");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("docker failed"));
+}
+
+#[test]
+fn deploy_reads_and_filters_dotenv_from_config_or_explicit_path() {
+    let dir = TestDir::new();
+    let runtime = dir.0.to_str().unwrap();
+    fs::create_dir(dir.0.join("config")).unwrap();
+    let yaml = "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n  environment:\n    TOKEN: {from_env: HOST_TOKEN}\n    EMPTY: {from_env: HOST_EMPTY}\n";
+    fs::write(dir.0.join("config/app.yaml"), yaml).unwrap();
+    fs::write(dir.0.join(".env"), "HOST_TOKEN=wrong\n").unwrap();
+    fs::write(dir.0.join("config/.env"), "HOST_TOKEN=default-secret\nHOST_EMPTY=\nUNUSED=private\n").unwrap();
+    fs::write(dir.0.join("custom.env"), "HOST_TOKEN=explicit-secret\nUNUSED=private\n").unwrap();
+    for (args, expected) in [
+        (vec!["deploy", "--file", "config/app.yaml", "--runtime-dir", runtime], serde_json::json!({"HOST_TOKEN":"default-secret","HOST_EMPTY":""})),
+        (vec!["deploy", "--env-file", "custom.env", "--runtime-dir", runtime, "--file", "config/app.yaml"], serde_json::json!({"HOST_TOKEN":"explicit-secret"})),
+        (vec!["deploy", "--file", "config/app.yaml", "--env-file", "custom.env", "--runtime-dir", runtime], serde_json::json!({"HOST_TOKEN":"explicit-secret"})),
+    ] {
+        let (output, request) = mock_request(&dir.0, &args, "{\"version\":1,\"result\":{\"Ok\":\"deployed\"}}\n");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(request["operation"]["yaml"]["yaml"], yaml);
+        assert_eq!(request["operation"]["yaml"]["dotenv"], expected);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("secret"));
+    }
+    fs::write(dir.0.join("custom.env"), format!("#{}", "x".repeat(1024 * 1024 - 1))).unwrap();
+    let (output, request) = mock_request(
+        &dir.0,
+        &["deploy", "--file", "config/app.yaml", "--env-file", "custom.env", "--runtime-dir", runtime],
+        "{\"version\":1,\"result\":{\"Ok\":\"deployed\"}}\n",
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(request["operation"]["yaml"]["dotenv"], serde_json::json!({}));
 }
 
 #[test]

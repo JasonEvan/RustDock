@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{error::Error, fmt, fs, path::Path};
+use std::{collections::{BTreeMap, BTreeSet}, error::Error, fmt, fs, path::Path};
 
 #[derive(Debug)]
 struct ConfigError(String);
@@ -28,7 +28,15 @@ struct Config {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct App { name: String, image: String, port: u16 }
+struct App {
+    name: String,
+    image: String,
+    port: u16,
+    #[serde(default, deserialize_with = "deserialize_environment")]
+    environment: BTreeMap<String, EnvironmentValue>,
+    #[serde(default)]
+    volumes: Vec<VolumeSpec>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Resources { memory: Option<String>, cpu: Option<f64> }
@@ -58,6 +66,134 @@ struct Stress { max_latency: Option<String>, max_error_rate: Option<String> }
 #[serde(deny_unknown_fields)]
 struct Logs { retention: Option<String> }
 
+// Docker env files preserve spaces and empty values, but cannot represent NUL
+// or line breaks. Keys and host references use portable environment names.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum EnvironmentValue {
+    Literal(#[serde(deserialize_with = "deserialize_string")] String),
+    FromEnv { #[serde(deserialize_with = "deserialize_string")] from_env: String },
+}
+
+impl fmt::Debug for EnvironmentValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Literal(_) => f.write_str("Literal([REDACTED])"),
+            Self::FromEnv { from_env } => f.debug_struct("FromEnv").field("from_env", from_env).finish(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeSpec {
+    pub name: String,
+    pub mount: String,
+}
+
+fn deserialize_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    struct StringVisitor;
+    impl<'de> serde::de::Visitor<'de> for StringVisitor {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("a string") }
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> { Ok(value.to_owned()) }
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> { Ok(value) }
+    }
+    deserializer.deserialize_any(StringVisitor)
+}
+
+fn deserialize_environment<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, EnvironmentValue>, D::Error> {
+    struct EnvironmentVisitor;
+    impl<'de> serde::de::Visitor<'de> for EnvironmentVisitor {
+        type Value = BTreeMap<String, EnvironmentValue>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("an environment mapping") }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, EnvironmentValue>()? {
+                if values.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate environment key"));
+                }
+            }
+            Ok(values)
+        }
+    }
+    deserializer.deserialize_map(EnvironmentVisitor)
+}
+
+fn environment_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn env_file_value(value: &str) -> bool {
+    !value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+}
+
+/// Parse dotenv assignments as data, without interpolation or escape processing.
+pub fn parse_dotenv(text: &str) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let mut values = BTreeMap::new();
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        let line = if let Some(line) = line.strip_suffix('\n') {
+            line.strip_suffix('\r').unwrap_or(line)
+        } else {
+            line
+        };
+        let error = || ConfigError(format!("invalid dotenv at line {}", index + 1));
+        if line.contains(['\0', '\r']) { return Err(Box::new(error())); }
+        if line.trim().is_empty() || line.trim_start().starts_with('#') { continue; }
+        let (name, value) = line.split_once('=').ok_or_else(error)?;
+        if !environment_name(name) { return Err(Box::new(error())); }
+        let value = if value.starts_with(['\'', '"']) {
+            let quote = value.as_bytes()[0];
+            if value.len() < 2 || value.as_bytes().last() != Some(&quote)
+                || value.as_bytes()[1..value.len() - 1].contains(&quote) {
+                return Err(Box::new(error()));
+            }
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        if values.insert(name.to_owned(), value.to_owned()).is_some() {
+            return Err(Box::new(error()));
+        }
+    }
+    Ok(values)
+}
+
+/// Resolve references from the supplied dotenv values, then the host environment.
+pub fn resolve_environment(spec: &Deployment, dotenv: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    resolve_environment_with(spec, dotenv, |name| std::env::var(name).ok())
+}
+
+fn resolve_environment_with(spec: &Deployment, dotenv: &BTreeMap<String, String>, get: impl Fn(&str) -> Option<String>) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let references: BTreeSet<&str> = spec.environment.values().filter_map(|value| match value {
+        EnvironmentValue::FromEnv { from_env } => Some(from_env.as_str()),
+        EnvironmentValue::Literal(_) => None,
+    }).collect();
+    for (name, value) in dotenv {
+        if !references.contains(name.as_str()) {
+            return Err(Box::new(ConfigError("dotenv contains an unreferenced variable".into())));
+        }
+        if !environment_name(name) || !env_file_value(value) {
+            return Err(Box::new(ConfigError("dotenv contains an invalid variable or value".into())));
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for (name, value) in &spec.environment {
+        let value = match value {
+            EnvironmentValue::Literal(value) => value.clone(),
+            EnvironmentValue::FromEnv { from_env } => dotenv.get(from_env).cloned().or_else(|| get(from_env))
+                .ok_or_else(|| invalid(&format!("environment variable {from_env}"), "is not set or is not valid Unicode"))?,
+        };
+        if !env_file_value(&value) {
+            return Err(Box::new(invalid(&format!("environment variable {name}"), "contains a character unsupported by Docker env files")));
+        }
+        resolved.insert(name.clone(), value);
+    }
+    Ok(resolved)
+}
+
 /// The supported deployment settings, with memory expressed as decimal bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deployment {
@@ -67,6 +203,10 @@ pub struct Deployment {
     pub memory: Option<String>,
     pub cpu: Option<f64>,
     pub route: Option<String>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, EnvironmentValue>,
+    #[serde(default)]
+    pub volumes: Vec<VolumeSpec>,
 }
 
 // Convert a decimal quantity exactly, rejecting fractional bytes and overflow.
@@ -112,7 +252,7 @@ pub fn validate_app_name(name: &str) -> Result<(), Box<dyn Error>> {
 
 /// Parse and validate a configuration for the currently supported deployment.
 pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
-    let value: serde_yaml::Value = serde_yaml::from_str(text)?;
+    let value: serde_yaml::Value = serde_yaml::from_str(text).map_err(|_| invalid("configuration", "invalid YAML or duplicate key"))?;
     if let Some(root) = value.as_mapping() {
         for section in ["watch", "vault", "stress", "logs"] {
             if root.contains_key(&serde_yaml::Value::String(section.into())) {
@@ -127,7 +267,7 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
             }
         }
     }
-    let config: Config = serde_yaml::from_value(value)?;
+    let config: Config = serde_yaml::from_value(value).map_err(|_| invalid("configuration", "invalid fields or values"))?;
     config.validate()?;
     validate_app_name(&config.app.name)?;
     if config.app.image.trim() != config.app.image || config.app.image.starts_with('-') {
@@ -143,7 +283,7 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
             return Err(Box::new(invalid("resources.cpu", "must be representable as a positive signed 64-bit number of nano CPUs")));
         }
     }
-    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()) })
+    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes })
 }
 
 fn invalid(field: &str, expected: &str) -> ConfigError {
@@ -223,6 +363,30 @@ impl Config {
         nonempty(&self.app.name, "app.name")?;
         nonempty(&self.app.image, "app.image")?;
         if self.app.port == 0 { return Err(invalid("app.port", "must be between 1 and 65535")); }
+        for (name, value) in &self.app.environment {
+            if !environment_name(name) { return Err(invalid("app.environment", "keys must match [A-Za-z_][A-Za-z0-9_]*")); }
+            match value {
+                EnvironmentValue::Literal(value) if !env_file_value(value) => return Err(invalid(&format!("app.environment.{name}"), "contains a character unsupported by Docker env files")),
+                EnvironmentValue::FromEnv { from_env } if !environment_name(from_env) => return Err(invalid(&format!("app.environment.{name}.from_env"), "must match [A-Za-z_][A-Za-z0-9_]*")),
+                _ => {}
+            }
+        }
+        let mut names = BTreeSet::new();
+        let mut mounts = BTreeSet::new();
+        for volume in &self.app.volumes {
+            if !volume.name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+                || !volume.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                || "rustdock-".len() + self.app.name.len() + 1 + volume.name.len() > 255 {
+                return Err(invalid("app.volumes.name", "must be a Docker-safe name whose namespaced length is at most 255 bytes"));
+            }
+            if !names.insert(&volume.name) { return Err(invalid("app.volumes.name", "must be unique")); }
+            let mount = &volume.mount;
+            if !mount.starts_with('/') || mount == "/" || mount.contains([',', '=', '\0', '\r', '\n'])
+                || mount[1..].split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+                return Err(invalid("app.volumes.mount", "must be an absolute, normalized non-root path without Docker mount delimiters"));
+            }
+            if !mounts.insert(mount) { return Err(invalid("app.volumes.mount", "must be unique")); }
+        }
         if let Some(r) = &self.resources {
             if let Some(v) = &r.memory { quantity(v, "resources.memory", &["b", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib"], "must be a positive size with lowercase unit b, kb, mb, gb, tb, kib, mib, gib, or tib (e.g. 512mb)")?; }
             if let Some(v) = r.cpu { if !v.is_finite() || v <= 0.0 { return Err(invalid("resources.cpu", "must be a positive number")); } }
@@ -259,13 +423,99 @@ impl Config {
 /// Read and validate a version 1 RustDock YAML configuration file.
 pub fn validate_file(path: &Path) -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(path).map_err(|e| ConfigError(format!("cannot read {}: {e}", path.display())))?;
-    let config: Config = serde_yaml::from_str(&text).map_err(|e| ConfigError(format!("invalid configuration in {}: {e}", path.display())))?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&text).map_err(|_| ConfigError(format!("invalid configuration in {}: invalid YAML or duplicate key", path.display())))?;
+    let config: Config = serde_yaml::from_value(value).map_err(|_| ConfigError(format!("invalid configuration in {}: invalid fields or values", path.display())))?;
     config.validate().map_err(|e| Box::new(ConfigError(format!("invalid configuration in {}: {e}", path.display()))) as Box<dyn Error>)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn environment_resolves_without_leaking_values() {
+        let text = "version: 1\napp:\n  name: app\n  image: image\n  port: 1\n  environment:\n    EMPTY: ''\n    TEXT: '  secret = value  '\n    REF: {from_env: HOST_REF}\n";
+        let spec = deployment_from_str(text).unwrap();
+        assert!(!format!("{spec:?}").contains("secret"));
+        let dotenv = BTreeMap::new();
+        let values = resolve_environment_with(&spec, &dotenv, |name| (name == "HOST_REF").then(|| " host value ".into())).unwrap();
+        assert_eq!(values["EMPTY"], "");
+        assert_eq!(values["TEXT"], "  secret = value  ");
+        assert_eq!(values["REF"], " host value ");
+        let error = resolve_environment_with(&spec, &dotenv, |_| None).unwrap_err().to_string();
+        assert!(error.contains("HOST_REF"));
+        let error = resolve_environment_with(&spec, &dotenv, |_| Some("secret\nvalue".into())).unwrap_err().to_string();
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn dotenv_parses_data_without_expansion() {
+        let values = parse_dotenv(" # comment\r\n\r\nEMPTY=\r\nSPACE=  a = b # c  \r\nSINGLE='a=$HOME # b'\nDOUBLE=\"a\\nb=${HOME}\"\nUNICODE=é\n").unwrap();
+        assert_eq!(values["EMPTY"], "");
+        assert_eq!(values["SPACE"], "  a = b # c  ");
+        assert_eq!(values["SINGLE"], "a=$HOME # b");
+        assert_eq!(values["DOUBLE"], "a\\nb=${HOME}");
+        assert_eq!(values["UNICODE"], "é");
+    }
+
+    #[test]
+    fn dotenv_rejects_malformed_lines_without_leaking_values() {
+        for bad in ["MISSING", "1BAD=secret", "BAD-NAME=secret", " BAD=secret", "BAD='secret", "BAD=\"secret'", "BAD='secret'junk", "BAD='sec'ret'", "BAD=secret\0x", "BAD=secret\rmore", "A=secret\nA=other"] {
+            let error = parse_dotenv(&format!("# comment\n{bad}")).unwrap_err().to_string();
+            assert!(error.contains("line 2") || error.contains("line 3"));
+            assert!(!error.contains("secret"));
+            assert!(!error.contains("other"));
+        }
+    }
+
+    #[test]
+    fn dotenv_resolution_checks_untrusted_values_and_priorities() {
+        let spec = deployment_from_str("version: 1\napp:\n  name: app\n  image: image\n  port: 1\n  environment:\n    FIRST: {from_env: HOST_REF}\n    SECOND: {from_env: HOST_REF}\n    OTHER: {from_env: OTHER_REF}\n").unwrap();
+        let mut dotenv = BTreeMap::from([("HOST_REF".to_owned(), String::new())]);
+        let values = resolve_environment_with(&spec, &dotenv, |name| (name == "OTHER_REF").then(|| "host".into())).unwrap();
+        assert_eq!(values["FIRST"], "");
+        assert_eq!(values["SECOND"], "");
+        assert_eq!(values["OTHER"], "host");
+        assert!(resolve_environment_with(&spec, &dotenv, |_| None).is_err());
+        dotenv.insert("HOST_REF".into(), "secret\nvalue".into());
+        let error = resolve_environment_with(&spec, &dotenv, |_| None).unwrap_err().to_string();
+        assert!(!error.contains("secret"));
+        dotenv.clear();
+        dotenv.insert("UNREFERENCED".into(), "secret".into());
+        let error = resolve_environment_with(&spec, &dotenv, |_| None).unwrap_err().to_string();
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn environment_rejects_invalid_yaml_and_values() {
+        for environment in [
+            "{A: true}", "{A: 123}", "{A: null}", "{A: {from_env: 123}}",
+            "{A: {from_env: OK, extra: x}}", "{A: x, A: y}", "{'1BAD': x}",
+            "{A: {from_env: BAD-NAME}}", "{A: \"secret\\nvalue\"}",
+            "{A: \"secret\\rvalue\"}", "{A: \"secret\\0value\"}",
+        ] {
+            let text = format!("version: 1\napp: {{name: app, image: image, port: 1, environment: {environment}}}\n");
+            let error = deployment_from_str(&text).unwrap_err().to_string();
+            assert!(!error.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn volumes_require_safe_unique_names_and_mounts() {
+        let config = |volumes: &str| format!("version: 1\napp: {{name: app, image: image, port: 1, volumes: {volumes}}}\n");
+        assert!(deployment_from_str(&config("[{name: data, mount: /var/data}]")).is_ok());
+        for volumes in [
+            "[{name: data, mount: /}]", "[{name: data, mount: relative}]",
+            "[{name: data, mount: /a//b}]", "[{name: data, mount: /a/../b}]",
+            "[{name: data, mount: /a/./b}]", "[{name: data, mount: /a/}]",
+            "[{name: data, mount: '/a,b'}]", "[{name: data, mount: '/a=b'}]",
+            "[{name: '-bad', mount: /a}]", "[{name: 'bad/name', mount: /a}]",
+            "[{name: a, mount: /a}, {name: a, mount: /b}]",
+            "[{name: a, mount: /a}, {name: b, mount: /a}]",
+        ] {
+            assert!(deployment_from_str(&config(volumes)).is_err(), "{volumes}");
+        }
+        assert!(deployment_from_str(&config(&format!("[{{name: {}, mount: /a}}]", "a".repeat(243)))).is_err());
+    }
     const MINIMAL: &str = "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n";
     #[test]
     fn deployment_rejects_unsupported_sections_even_when_empty_or_null() {

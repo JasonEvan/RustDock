@@ -53,7 +53,7 @@ fn help_and_version() {
     let help = dir.run(&["--help"]);
     assert_success(&help);
     let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon stop") && text.contains("daemon status") && text.contains("--foreground") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir") && text.contains("route status <app>"));
+    assert!(text.contains("init") && text.contains("config validate") && text.contains("daemon start") && text.contains("daemon stop") && text.contains("daemon status") && text.contains("--foreground") && text.contains("deploy") && text.contains("ps") && text.contains("--runtime-dir") && text.contains("--env-file") && text.contains("route status <app>"));
     let version = dir.run(&["--version"]);
     assert_success(&version);
     assert!(String::from_utf8(version.stdout).unwrap().contains(env!("CARGO_PKG_VERSION")));
@@ -74,6 +74,21 @@ fn init_creates_valid_file_without_overwriting() {
     fs::write(&path, &with_route).unwrap();
     assert_success(&dir.run(&["config", "validate"]));
     rustdock_config::deployment_from_str(&with_route).unwrap();
+    let with_app_options = template
+        .replace(
+            "  # environment:\n  #   APP_MODE: \"production\"\n  #   API_TOKEN: {from_env: API_TOKEN}",
+            "  environment:\n    APP_MODE: \"production\"\n    API_TOKEN: {from_env: API_TOKEN}",
+        )
+        .replace(
+            "  # volumes:\n  #   - name: data\n  #     mount: /var/lib/my-app",
+            "  volumes:\n    - name: data\n      mount: /var/lib/my-app",
+        );
+    assert_ne!(with_app_options, template);
+    fs::write(&path, &with_app_options).unwrap();
+    assert_success(&dir.run(&["config", "validate"]));
+    let deployment = rustdock_config::deployment_from_str(&with_app_options).unwrap();
+    assert_eq!(deployment.environment.len(), 2);
+    assert_eq!(deployment.volumes.len(), 1);
     fs::write(&path, "konten pengguna\n").unwrap();
     assert_error(&dir.run(&["init"]));
     assert_eq!(fs::read_to_string(path).unwrap(), "konten pengguna\n");
@@ -96,21 +111,62 @@ fn validate_custom_file_and_report_errors() {
 }
 
 #[test]
+fn validate_environment_and_volumes_reports_invalid_config() {
+    let dir = TestDir::new();
+    let path = dir.0.join("custom.yaml");
+    for invalid in [
+        "  environment:\n    TOKEN: {from_env: [INVALID]}\n",
+        "  volumes:\n    - name: data\n",
+    ] {
+        fs::write(
+            &path,
+            format!("version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n{invalid}"),
+        )
+        .unwrap();
+        assert_error(&dir.run(&["config", "validate", "--file", "custom.yaml"]));
+    }
+}
+
+#[test]
 fn deploy_and_ps_reject_invalid_arguments_and_missing_files() {
     let dir = TestDir::new();
     for args in [
         &["deploy", "--file"][..],
         &["deploy", "--runtime-dir"][..],
+        &["deploy", "--env-file"][..],
+        &["deploy", "--env-file", "--file", "config.yaml"][..],
+        &["deploy", "--env-file", "one", "--env-file", "two"][..],
         &["deploy", "--file", "--runtime-dir", "runtime"][..],
         &["deploy", "--file", "one", "--file", "two"][..],
         &["deploy", "--runtime-dir", "one", "--runtime-dir", "two"][..],
         &["deploy", "--unknown"][..],
         &["ps", "--file", "config.yaml"][..],
+        &["ps", "--env-file", "config.env"][..],
         &["ps", "--runtime-dir"][..],
         &["ps", "unexpected"][..],
         &["deploy", "--file", "missing.yaml"][..],
     ] {
         assert_error(&dir.run(args));
+    }
+}
+
+#[test]
+fn deploy_rejects_unreadable_or_invalid_dotenv_without_disclosing_values() {
+    let dir = TestDir::new();
+    fs::write(dir.0.join("rustdock.yaml"), "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n").unwrap();
+    assert_error(&dir.run(&["deploy", "--env-file", "missing"]));
+    fs::create_dir(dir.0.join(".env")).unwrap();
+    assert_error(&dir.run(&["deploy"]));
+    fs::remove_dir(dir.0.join(".env")).unwrap();
+    for contents in [
+        b"SECRET=hidden-value\nINVALID=one\nINVALID=two\n".to_vec(),
+        b"SECRET=hidden-value\n\xff".to_vec(),
+        vec![b'x'; 1024 * 1024 + 1],
+    ] {
+        fs::write(dir.0.join("bad.env"), contents).unwrap();
+        let output = dir.run(&["deploy", "--env-file", "bad.env"]);
+        assert_error(&output);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("hidden-value"));
     }
 }
 

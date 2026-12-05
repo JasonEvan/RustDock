@@ -56,6 +56,39 @@ Deployment memakai strategi replace: image baru di-pull sebelum container lama d
 
 Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti blue-green, rollback otomatis, watch, vault, stress, dan logs.
 
+## Environment dan volume aplikasi
+
+```yaml
+app:
+  name: golden-backend
+  image: registry.example.com/backend:latest
+  port: 3000
+  environment:
+    APP_ENV: production
+    DATABASE_URL:
+      from_env: GOLDEN_DATABASE_URL
+  volumes:
+    - name: data
+      mount: /var/lib/golden
+```
+
+Nilai environment literal harus berupa string YAML. Untuk `from_env`, RustDock mencari nilai di `.env` pada direktori yang sama dengan file YAML; jika key tidak ada, RustDock memakai environment daemon. Jika tidak ada di keduanya, deployment gagal sebelum container diganti. Nilai kosong tetap valid. Perubahan `.env` berlaku pada deploy berikutnya tanpa restart daemon.
+
+```sh
+rustdock deploy --file /srv/app/rustdock.yaml
+rustdock deploy --file /srv/app/rustdock.yaml --env-file /srv/secrets/app.env
+```
+
+File `.env` default boleh tidak ada; file `--env-file` eksplisit wajib ada. Path `--env-file` relatif dihitung dari direktori saat ini. Hanya key yang direferensikan oleh `from_env` yang dikirim ke daemon. Nilai literal di YAML tidak digantikan oleh `.env`.
+
+Format `.env` adalah satu `NAMA=nilai` per baris, dengan nama `[A-Za-z_][A-Za-z0-9_]*`. Baris kosong dan baris komentar `#` diabaikan. Nilai boleh kosong atau diapit kutip tunggal/ganda; spasi tepi pada nilai tanpa kutip dipertahankan. `#` dalam nilai adalah teks. Key duplikat, nilai multiline, dan sintaks `export` ditolak. File dibaca sebagai data: tidak ada eksekusi shell, escape sequence, atau ekspansi `$VAR`/`${VAR}`. Nilai tidak boleh mengandung NUL, carriage return, atau baris baru karena memakai format env-file Docker.
+
+Jangan commit `.env` berisi rahasia; tambahkan `.env` ke `.gitignore` repository aplikasi secara manual. RustDock tidak mengubah file atau permission pengguna.
+
+`from_env` bukan vault: nilai dapat dilihat oleh pihak yang bisa meng-inspect container Docker. Nilai literal juga dapat dibaca dari file YAML. Selama deployment, nilai disimpan dalam file environment privat sementara dan dibersihkan setelah digunakan; file dapat tertinggal jika proses dibunuh paksa. Amankan host dan akses Docker. Jika environment dikonfigurasi, output mentah pull Docker disembunyikan untuk mengurangi risiko kebocoran nilai; tahapan deployment tetap ditampilkan.
+
+`volumes` menggunakan Docker named volume dengan namespace aplikasi, bukan bind mount ke host. Data bertahan setelah redeploy, stop, restart, dan `remove`; volume tidak otomatis dihapus walaupun dihapus dari YAML. Nama volume yang sudah digunakan oleh resource tanpa label RustDock yang sesuai ditolak. Writable layer container tetap hilang saat container diganti atau dihapus.
+
 ## Routing HTTPS dengan Caddy
 
 Routing memerlukan **instance Caddy khusus RustDock** di host, bukan instance yang sedang melayani konfigurasi lain. Instal Caddy secara terpisah dan jalankan sebagai user yang sama dengan daemon RustDock. Siapkan direktori state privat dan konfigurasi bootstrap JSON:

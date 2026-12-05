@@ -1,9 +1,13 @@
 use rustdock_config::Deployment;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -13,6 +17,41 @@ type Result<T, E = Box<dyn Error + Send + Sync>> = std::result::Result<T, E>;
 const OWNER_LABEL: &str = "rustdock.owner";
 const APP_LABEL: &str = "rustdock.app";
 const OWNER: &str = "rustdock";
+const VOLUME_LABEL: &str = "rustdock.volume";
+
+struct EnvFile(PathBuf);
+
+impl EnvFile {
+    fn new(environment: &BTreeMap<String, String>) -> Result<Self> {
+        for (key, value) in environment {
+            if key.contains(['\0', '\r', '\n', '=']) || value.contains(['\0', '\r', '\n']) {
+                return Err(io::Error::other(format!("invalid environment entry {key:?}")).into());
+            }
+        }
+        let mut random = fs::File::open("/dev/urandom")?;
+        loop {
+            let mut bytes = [0u8; 16];
+            random.read_exact(&mut bytes)?;
+            let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            let path = std::env::temp_dir().join(format!("rustdock-env-{suffix}"));
+            match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(mut file) => {
+                    let guard = Self(path);
+                    for (key, value) in environment {
+                        writeln!(file, "{key}={value}")?;
+                    }
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+}
+
+impl Drop for EnvFile {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
 
 struct Docker {
     executable: OsString,
@@ -112,6 +151,53 @@ impl Docker {
     fn inspect(&self, id: &str) -> Result<Value> {
         let output = self.command(["inspect", "--format", "{{json .}}", id])?;
         Ok(serde_json::from_str(&output)?)
+    }
+
+    fn volume_exists(&self, name: &str) -> Result<bool> {
+        let output = self.command(["volume", "ls", "--format", "{{.Name}}"])?;
+        Ok(output.lines().any(|line| line == name))
+    }
+
+    fn verify_volume(&self, spec: &Deployment, volume: &rustdock_config::VolumeSpec) -> Result<()> {
+        let name = format!("rustdock-{}-{}", spec.name, volume.name);
+        let output = self.command(["volume", "inspect", "--format", "{{json .}}", &name])?;
+        let inspected: Value = serde_json::from_str(&output)?;
+        let labels = &inspected["Labels"];
+        if inspected["Name"].as_str() != Some(&name)
+            || labels[OWNER_LABEL].as_str() != Some(OWNER)
+            || labels[APP_LABEL].as_str() != Some(&spec.name)
+            || labels[VOLUME_LABEL].as_str() != Some(&volume.name)
+        {
+            return Err(io::Error::other(format!("volume {name} is not owned by RustDock for this app and volume")).into());
+        }
+        Ok(())
+    }
+
+    fn preflight(&self, spec: &Deployment) -> Result<()> {
+        for volume in &spec.volumes {
+            let name = format!("rustdock-{}-{}", spec.name, volume.name);
+            if self.volume_exists(&name)? {
+                self.verify_volume(spec, volume)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_volumes(&self, spec: &Deployment) -> Result<()> {
+        for volume in &spec.volumes {
+            let name = format!("rustdock-{}-{}", spec.name, volume.name);
+            if !self.volume_exists(&name)? {
+                let output = self.command(["volume", "create",
+                    "--label", &format!("{OWNER_LABEL}={OWNER}"),
+                    "--label", &format!("{APP_LABEL}={}", spec.name),
+                    "--label", &format!("{VOLUME_LABEL}={}", volume.name), &name])?;
+                if output.trim() != name {
+                    return Err(io::Error::other(format!("docker volume create returned a different name for {name}")).into());
+                }
+            }
+            self.verify_volume(spec, volume)?;
+        }
+        Ok(())
     }
     fn owned_container(&self, app: &str) -> Result<(String, Value)> {
         rustdock_config::validate_app_name(app).map_err(|err| io::Error::other(err.to_string()))?;
@@ -215,10 +301,34 @@ impl Docker {
     }
 
 
-    fn deploy(&self, spec: &Deployment, progress: &mut dyn FnMut(&str)) -> Result<String> {
-        // Pull before changing a running deployment, including when the image is already cached.
+    fn deploy(&self, spec: &Deployment, environment: &BTreeMap<String, String>, progress: &mut dyn FnMut(&str)) -> Result<String> {
+        let result = self.deploy_inner(spec, environment, progress);
+        let sanitize = |mut text: String| {
+            for value in environment.values().filter(|value| !value.is_empty()) {
+                text = text.replace(value, "[redacted]");
+            }
+            text
+        };
+        result.map(sanitize).map_err(|err| {
+            let mut message = sanitize(err.to_string());
+            if !spec.volumes.is_empty() {
+                message.push_str("; created volumes may remain");
+            }
+            io::Error::other(message).into()
+        })
+    }
+
+    fn deploy_inner(&self, spec: &Deployment, environment: &BTreeMap<String, String>, progress: &mut dyn FnMut(&str)) -> Result<String> {
+        // Validate and create the private file before changing a running deployment.
+        let env_file = if environment.is_empty() { None } else { Some(EnvFile::new(environment)?) };
         progress("Pulling image...\n");
-        self.pull(&spec.image, progress)?;
+        if environment.is_empty() {
+            self.pull(&spec.image, progress)?;
+        } else {
+            // Docker output may contain secrets split across chunks.
+            self.pull(&spec.image, &mut |_| {}).map_err(|_| io::Error::other("docker pull failed"))?;
+        }
+        self.prepare_volumes(spec)?;
         let name = format!("rustdock-{}", spec.name);
         progress("Checking existing containers for replacement...\n");
         let containers = self.containers(false)?;
@@ -249,10 +359,22 @@ impl Docker {
         if let Some(cpu) = spec.cpu {
             args.extend(["--cpus".into(), cpu.to_string()]);
         }
+        if let Some(file) = &env_file {
+            args.extend(["--env-file".into(), file.0.to_string_lossy().into_owned()]);
+        }
+        for volume in &spec.volumes {
+            args.extend(["--mount".into(), format!("type=volume,source=rustdock-{}-{},target={}", spec.name, volume.name, volume.mount)]);
+        }
         args.push(spec.image.clone());
-        let mut start = || -> Result<String> {
+        let start = || -> Result<String> {
             progress("Starting the new container...\n");
-            let id = self.command(&args)?;
+            // Docker may echo env-file contents on failure; never propagate its output.
+            let output = Command::new(&self.executable).args(&args).output()?;
+            drop(env_file);
+            if !output.status.success() {
+                return Err(io::Error::other(format!("docker run failed ({})", output.status)).into());
+            }
+            let id = String::from_utf8(output.stdout).map_err(|_| io::Error::other("docker run returned invalid output"))?;
             let id = id.trim();
             if id.is_empty() {
                 return Err(io::Error::other("docker run returned an empty container ID").into());
@@ -332,8 +454,13 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
 }
 
 /// Pull and deploy an application, replacing only its RustDock-owned container.
-pub fn deploy(spec: &Deployment, progress: &mut dyn FnMut(&str)) -> Result<String> {
-    Docker::new().deploy(spec, progress)
+pub fn deploy(spec: &Deployment, environment: &BTreeMap<String, String>, progress: &mut dyn FnMut(&str)) -> Result<String> {
+    Docker::new().deploy(spec, environment, progress)
+}
+
+/// Check that existing named volumes belong to this deployment before pulling.
+pub fn preflight(spec: &Deployment) -> Result<()> {
+    Docker::new().preflight(spec)
 }
 
 /// List RustDock-owned containers, including stopped containers.
@@ -376,7 +503,110 @@ mod tests {
         fn calls(&self) -> String { fs::read_to_string(self.dir.join("args")).unwrap() }
     }
     impl Drop for Fake { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); } }
-    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None } }
+    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new() } }
+
+    #[test]
+    fn environment_file_is_private_preserves_values_and_is_removed_after_failure() {
+        let fake = Fake::new(r#"case "$1" in
+pull) echo 'secret value' ;;
+ps) ;;
+run)
+  while [ "$1" != "--env-file" ]; do shift; done
+  file="$2"
+  cp "$file" "$(dirname "$0")/contents"
+  stat -f '%Lp' "$file" > "$(dirname "$0")/mode" 2>/dev/null || stat -c '%a' "$file" > "$(dirname "$0")/mode"
+  printf '%s' "$file" > "$(dirname "$0")/path"
+  cat "$file" >&2
+  exit 1 ;;
+esac"#);
+        let environment = BTreeMap::from([("EMPTY".into(), "".into()), ("TOKEN".into(), "secret value".into())]);
+        let mut progress = String::new();
+        let error = fake.docker.deploy(&spec(), &environment, &mut |s| progress.push_str(s)).unwrap_err().to_string();
+        assert!(!error.contains("secret value"));
+        assert!(!progress.contains("secret value"));
+        assert!(!fake.calls().contains("secret value"));
+        assert_eq!(fs::read_to_string(fake.dir.join("contents")).unwrap(), "EMPTY=\nTOKEN=secret value\n");
+        assert_eq!(fs::read_to_string(fake.dir.join("mode")).unwrap().trim(), "600");
+        let path = fs::read_to_string(fake.dir.join("path")).unwrap();
+        assert!(!PathBuf::from(path).exists());
+    }
+
+    #[test]
+    fn short_environment_value_does_not_reject_container_id() {
+        let fake = Fake::new(r#"case "$1" in
+pull|ps) ;;
+run) echo abcdef ;;
+inspect) echo '{"State":{"Running":true}}' ;;
+esac"#);
+        let environment = BTreeMap::from([("TOKEN".into(), "a".into())]);
+        assert!(fake.docker.deploy(&spec(), &environment, &mut |_| {}).is_ok());
+    }
+
+    #[test]
+    fn invalid_environment_does_not_invoke_docker() {
+        for value in ["a\nb", "a\rb", "a\0b"] {
+            let fake = Fake::new("exit 1");
+            let environment = BTreeMap::from([("TOKEN".into(), value.into())]);
+            let error = fake.docker.deploy(&spec(), &environment, &mut |_| {}).unwrap_err().to_string();
+            assert!(!error.contains(value));
+            assert!(!fake.dir.join("args").exists());
+        }
+    }
+
+    #[test]
+    fn volume_preflight_refuses_foreign_and_reuses_owned() {
+        for (owner, expected) in [("rustdock", true), ("foreign", false)] {
+            let fake = Fake::new(&format!(r#"case "$2" in
+ls) echo rustdock-app-data ;;
+inspect) echo '{{"Name":"rustdock-app-data","Labels":{{"rustdock.owner":"{owner}","rustdock.app":"app","rustdock.volume":"data"}}}}' ;;
+*) exit 1 ;;
+esac"#));
+            let mut deployment = spec();
+            deployment.volumes.push(rustdock_config::VolumeSpec { name: "data".into(), mount: "/data".into() });
+            assert_eq!(fake.docker.preflight(&deployment).is_ok(), expected);
+            assert!(!fake.calls().contains("volume create"));
+        }
+    }
+
+    #[test]
+    fn volume_creation_is_verified_before_container_removal() {
+        let fake = Fake::new(r#"case "$1 $2" in
+'pull image:latest') ;;
+'volume ls') ;;
+'volume create') echo rustdock-app-data ;;
+'volume inspect') echo '{"Name":"rustdock-app-data","Labels":{"rustdock.owner":"foreign"}}' ;;
+*) exit 1 ;;
+esac"#);
+        let mut deployment = spec();
+        deployment.volumes.push(rustdock_config::VolumeSpec { name: "data".into(), mount: "/data".into() });
+        fake.docker.preflight(&deployment).unwrap();
+        let error = fake.docker.deploy(&deployment, &BTreeMap::new(), &mut |_| {}).unwrap_err().to_string();
+        assert!(error.contains("volumes may remain"));
+        let calls = fake.calls();
+        assert!(calls.contains("volume create --label rustdock.owner=rustdock --label rustdock.app=app --label rustdock.volume=data rustdock-app-data"));
+        assert!(!calls.contains("rm -f"));
+        assert!(!calls.contains("volume rm"));
+    }
+
+    #[test]
+    fn owned_volume_is_reused_and_mounted_without_removal() {
+        let fake = Fake::new(r#"case "$1 $2" in
+'volume ls') echo rustdock-app-data ;;
+'volume inspect') echo '{"Name":"rustdock-app-data","Labels":{"rustdock.owner":"rustdock","rustdock.app":"app","rustdock.volume":"data"}}' ;;
+'pull image:latest'|'ps -a') ;;
+'run -d') echo new ;;
+'inspect --format') echo '{"State":{"Running":true}}' ;;
+*) exit 1 ;;
+esac"#);
+        let mut deployment = spec();
+        deployment.volumes.push(rustdock_config::VolumeSpec { name: "data".into(), mount: "/data".into() });
+        fake.docker.preflight(&deployment).unwrap();
+        fake.docker.deploy(&deployment, &BTreeMap::new(), &mut |_| {}).unwrap();
+        let calls = fake.calls();
+        assert!(calls.contains("--mount type=volume,source=rustdock-app-data,target=/data"));
+        assert!(!calls.contains("volume create"));
+        assert!(!calls.contains("volume rm"));
+    }
 
     #[test]
     fn deploy_pulls_then_replaces_owned_container_and_checks_running() {
@@ -387,7 +617,7 @@ inspect) if [ "$4" = old ]; then echo '{"Config":{"Labels":{"rustdock.owner":"ru
 run) echo new ;;
 *) exit 1 ;;
 esac"#);
-        assert!(fake.docker.deploy(&spec(), &mut |_| {}).unwrap().contains("new"));
+        assert!(fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap().contains("new"));
         let calls = fake.calls();
         let lines: Vec<_> = calls.lines().collect();
         assert_eq!(lines[0], "pull image:latest");
@@ -406,7 +636,7 @@ ps) echo '{"ID":"foreign","Names":"rustdock-app"}' ;;
 inspect) echo '{"Config":{"Labels":{}}}' ;;
 *) exit 1 ;;
 esac"#);
-        assert!(fake.docker.deploy(&spec(), &mut |_| {}).unwrap_err().to_string().contains("different container"));
+        assert!(fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap_err().to_string().contains("different container"));
         assert!(!fake.calls().contains("rm -f"));
     }
 
@@ -418,7 +648,7 @@ ps) echo '{"ID":"old","Names":"rustdock-app"}' ;;
 inspect) if [ "$4" = old ]; then echo '{"Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}}}'; else echo '{"State":{"Running":false}}'; fi ;;
 run) echo new ;;
 esac"#);
-        let error = fake.docker.deploy(&spec(), &mut |_| {}).unwrap_err().to_string();
+        let error = fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap_err().to_string();
         assert!(error.contains("not running"));
         assert!(error.contains("may be offline"));
     }
@@ -426,7 +656,7 @@ esac"#);
     #[test]
     fn pull_failure_leaves_existing_container_untouched() {
         let fake = Fake::new("echo 'registry unavailable' >&2; exit 1");
-        let error = fake.docker.deploy(&spec(), &mut |_| {}).unwrap_err().to_string();
+        let error = fake.docker.deploy(&spec(), &BTreeMap::new(), &mut |_| {}).unwrap_err().to_string();
         assert!(error.contains("registry unavailable"));
         assert_eq!(fake.calls().lines().collect::<Vec<_>>(), ["pull image:latest"]);
     }

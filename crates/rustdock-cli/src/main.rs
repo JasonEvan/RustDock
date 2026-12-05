@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 const HELP: &str = "\
@@ -12,7 +12,7 @@ Penggunaan:
 Perintah:
   init                 Buat rustdock.yaml
   config validate      Validasi konfigurasi [--file PATH]
-  deploy               Deploy aplikasi [--file PATH]
+  deploy               Deploy aplikasi [--file PATH] [--env-file PATH]
   ps                   Tampilkan status aplikasi
   logs <app>           Tampilkan log aplikasi [--follow] [--tail N]
   restart <app>        Mulai ulang aplikasi
@@ -32,6 +32,8 @@ Catatan:
   --runtime-dir berlaku untuk daemon, deploy, ps, logs, restart, stop,
   remove, dan route status. Gunakan direktori yang sama dengan daemon.
   logs menampilkan 100 baris terakhir secara default.
+  deploy membaca .env di direktori konfigurasi jika tersedia; --env-file
+  memilih file lain relatif terhadap direktori kerja.
   remove menghapus writable layer; image dan volume tidak dihapus.
   Daemon dapat menunggu operasi Docker selesai sebelum berhenti.
 ";
@@ -45,6 +47,18 @@ app:
   name: my-app
   image: example.com/my-app:latest
   port: 3000
+
+  # Variabel literal tersimpan dalam konfigurasi; ini bukan vault untuk rahasia.
+  # from_env mengambil nilai dari .env, lalu environment proses daemon.
+  # environment:
+  #   APP_MODE: \"production\"
+  #   API_TOKEN: {from_env: API_TOKEN}
+
+  # Named volume mempertahankan data antar deployment dan saat container
+  # dihapus dengan remove; volume tidak otomatis dihapus.
+  # volumes:
+  #   - name: data
+  #     mount: /var/lib/my-app
 
 # Batas resource aplikasi: memory menggunakan unit seperti mb,
 # dan cpu adalah jumlah core (misalnya 0.5 untuk setengah core).
@@ -119,14 +133,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             daemon_command(action, runtime_dir, foreground)?;
         }
         [command, options @ ..] if command == "deploy" => {
-            let (file, runtime_dir) = deployment_options(options, true)?;
+            let (file, env_file, runtime_dir) = deployment_options(options, true)?;
             let path = file.unwrap_or_else(|| Path::new("rustdock.yaml"));
             let yaml = std::fs::read_to_string(path)
                 .map_err(|err| format!("Tidak dapat membaca {}: {err}", path.display()))?;
-            rustdock_config::deployment_from_str(&yaml)?;
+            let spec = rustdock_config::deployment_from_str(&yaml)?;
+            let default_env = path.parent().unwrap_or_else(|| Path::new("")).join(".env");
+            let mut dotenv = read_dotenv(env_file.unwrap_or(&default_env), env_file.is_some())?;
+            dotenv.retain(|name, _| spec.environment.values().any(|value| {
+                matches!(value, rustdock_config::EnvironmentValue::FromEnv { from_env } if from_env == name)
+            }));
             let mut stdout = std::io::stdout().lock();
             let mut output_error = None;
-            let result = rustdock_daemon::deploy(runtime_dir, &yaml, &mut |chunk| {
+            let result = rustdock_daemon::deploy(runtime_dir, &yaml, &dotenv, &mut |chunk| {
                 if output_error.is_none() {
                     if let Err(err) = stdout.write_all(chunk.as_bytes()).and_then(|()| stdout.flush()) {
                         output_error = Some(err);
@@ -140,7 +159,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_result(&result);
         }
         [command, options @ ..] if command == "ps" => {
-            let (_, runtime_dir) = deployment_options(options, false)?;
+            let (_, _, runtime_dir) = deployment_options(options, false)?;
             print_result(&rustdock_daemon::list(runtime_dir)?);
         }
         [route, action, name, options @ ..] if route == "route" && action == "status" => {
@@ -181,13 +200,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn deployment_options(
     options: &[OsString],
     allow_file: bool,
-) -> Result<(Option<&Path>, Option<&Path>), Box<dyn std::error::Error>> {
+) -> Result<(Option<&Path>, Option<&Path>, Option<&Path>), Box<dyn std::error::Error>> {
     let mut file = None;
+    let mut env_file = None;
     let mut runtime_dir = None;
     let mut args = options.iter();
     while let Some(option) = args.next() {
         let target = if option == "--file" && allow_file {
             &mut file
+        } else if option == "--env-file" && allow_file {
+            &mut env_file
         } else if option == "--runtime-dir" {
             &mut runtime_dir
         } else {
@@ -202,7 +224,24 @@ fn deployment_options(
         }
         *target = Some(Path::new(value));
     }
-    Ok((file, runtime_dir))
+    Ok((file, env_file, runtime_dir))
+}
+
+fn read_dotenv(path: &Path, explicit: bool) -> Result<std::collections::BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    const LIMIT: u64 = 1024 * 1024;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if !explicit && err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(err) => return Err(format!("Tidak dapat membuka file dotenv: {err}").into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)
+        .map_err(|err| format!("Tidak dapat membaca file dotenv: {err}"))?;
+    if bytes.len() > LIMIT as usize {
+        return Err("File dotenv melebihi batas 1 MiB".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "File dotenv harus berupa UTF-8")?;
+    rustdock_config::parse_dotenv(text)
 }
 
 fn lifecycle_options(

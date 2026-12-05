@@ -1,5 +1,6 @@
 //! Local daemon and its IPC client.
 
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
@@ -37,7 +38,7 @@ struct Request {
 enum Operation {
     Status,
     Stop,
-    Deploy(String),
+    Deploy { yaml: String, dotenv: BTreeMap<String, String> },
     List,
     Lifecycle { action: String, name: String },
     RouteStatus { name: String },
@@ -388,7 +389,7 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
     let deadline = Instant::now() + TIMEOUT;
     let message = read_message(&mut stream, Some(signal), deadline)?;
     let request: Request = serde_json::from_slice(&message)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid daemon request"))?;
     let stop = request.version == VERSION && matches!(request.operation, Operation::Stop);
     let result = if request.version != VERSION {
         Err(format!("unsupported protocol version: {}", request.version))
@@ -445,9 +446,11 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                 rustdock_deploy::logs(&name, tail, follow, &mut progress, &cancelled)
                     .map(|()| String::new()).map_err(|e| e.to_string())
             }
-            Operation::Deploy(yaml) => match rustdock_config::deployment_from_str(&yaml) {
+            Operation::Deploy { yaml, dotenv } => match rustdock_config::deployment_from_str(&yaml) {
                 Err(e) => Err(e.to_string()),
-                Ok(spec) => {
+                Ok(spec) => match rustdock_config::resolve_environment(&spec, &dotenv) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(environment) => {
                     let mut guard = deployment.lock().unwrap_or_else(|e| e.into_inner());
                     let mut fd = libc::pollfd { fd: signal, events: libc::POLLIN, revents: 0 };
                     if unsafe { libc::poll(&mut fd, 1, 0) } != 0 {
@@ -464,7 +467,14 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                             remaining = &remaining[end..];
                         }
                     };
-                    match router_if_needed(&mut guard, spec.route.is_some()) {
+                    let volume_preflight = if spec.volumes.is_empty() {
+                        Ok(())
+                    } else {
+                        rustdock_deploy::preflight(&spec).map_err(|e| e.to_string())
+                    };
+                    match volume_preflight {
+                        Err(e) => Err(e),
+                        Ok(()) => match router_if_needed(&mut guard, spec.route.is_some()) {
                         Err(e) => Err(e),
                         Ok(mut router) => {
                             let preflight = match router.as_deref_mut() {
@@ -474,7 +484,7 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                             };
                             match preflight {
                                 Err(e) => Err(e),
-                                Ok(()) => match rustdock_deploy::deploy(&spec, &mut progress) {
+                                Ok(()) => match rustdock_deploy::deploy(&spec, &environment, &mut progress) {
                                     Err(e) => Err(e.to_string()),
                                     Ok(result) => match router {
                                         Some(router) => router.apply(&spec.name, spec.route.as_deref(), spec.port)
@@ -488,6 +498,8 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                                 },
                             }
                         }
+                        },
+                    }
                     }
                 }
             },
@@ -726,8 +738,8 @@ pub fn stop(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>
 }
 
 /// Submit a YAML deployment to the daemon.
-pub fn deploy(runtime_dir: Option<&Path>, yaml: &str, progress: &mut dyn FnMut(&str)) -> Result<String, Box<dyn std::error::Error>> {
-    request(runtime_dir, Operation::Deploy(yaml.to_owned()), DEPLOY_TIMEOUT, Some(progress))
+pub fn deploy(runtime_dir: Option<&Path>, yaml: &str, dotenv: &BTreeMap<String, String>, progress: &mut dyn FnMut(&str)) -> Result<String, Box<dyn std::error::Error>> {
+    request(runtime_dir, Operation::Deploy { yaml: yaml.to_owned(), dotenv: dotenv.clone() }, DEPLOY_TIMEOUT, Some(progress))
 }
 
 /// List deployments known to Docker.
@@ -903,8 +915,75 @@ mod tests {
 
     #[test]
     fn deployment_is_validated_by_server() {
-        let response = exchange(Request { version: VERSION, operation: Operation::Deploy("not a deployment".into()) });
+        let response = exchange(Request { version: VERSION, operation: Operation::Deploy { yaml: "not a deployment".into(), dotenv: BTreeMap::new() } });
         assert!(response.result.is_err());
+    }
+
+    #[test]
+    fn missing_environment_is_rejected_over_ipc_before_preflight() {
+        let missing = format!("RUSTDOCK_TEST_MISSING_{}", std::process::id());
+        assert!(std::env::var_os(&missing).is_none());
+        let yaml = format!(
+            "version: 1\napp:\n  name: envtest\n  image: example/app:latest\n  port: 3000\n  environment:\n    SECRET: 'literal-secret-value'\n    REQUIRED: {{from_env: {missing}}}\n  volumes:\n    - name: data\n      mount: /data\nroute:\n  domain: example.com\n  tls: automatic\n"
+        );
+        let response = exchange(Request { version: VERSION, operation: Operation::Deploy { yaml, dotenv: BTreeMap::new() } });
+        let error = response.result.unwrap_err();
+        assert!(error.contains(&missing), "{error}");
+        assert!(!error.contains("literal-secret-value"));
+    }
+
+    #[test]
+    fn deploy_protocol_carries_dotenv_in_nested_payload() {
+        let request = Request {
+            version: VERSION,
+            operation: Operation::Deploy {
+                yaml: "deployment".into(),
+                dotenv: BTreeMap::from([("SECRET".into(), "private".into())]),
+            },
+        };
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["operation"], serde_json::json!({
+            "type": "deploy",
+            "yaml": { "yaml": "deployment", "dotenv": { "SECRET": "private" } }
+        }));
+    }
+
+    #[test]
+    fn unreferenced_dotenv_is_rejected_over_ipc_without_value() {
+        let yaml = "version: 1\napp:\n  name: envtest\n  image: example/app:latest\n  port: 3000\n";
+        let response = exchange(Request {
+            version: VERSION,
+            operation: Operation::Deploy {
+                yaml: yaml.into(),
+                dotenv: BTreeMap::from([("UNREFERENCED".into(), "private-dotenv-value".into())]),
+            },
+        });
+        let error = response.result.unwrap_err();
+        assert!(!error.contains("private-dotenv-value"));
+    }
+
+    #[test]
+    fn daemon_environment_fallback_and_dotenv_precedence() {
+        let name = format!("RUSTDOCK_DAEMON_TEST_ENV_{}", std::process::id());
+        // This unique variable is used only by this test.
+        unsafe { std::env::set_var(&name, "daemon-value") };
+        let yaml = format!("version: 1\napp:\n  name: envtest\n  image: example/app:latest\n  port: 3000\n  environment:\n    REQUIRED: {{from_env: {name}}}\n");
+        let spec = rustdock_config::deployment_from_str(&yaml).unwrap();
+        let inherited = rustdock_config::resolve_environment(&spec, &BTreeMap::new()).unwrap();
+        let supplied = rustdock_config::resolve_environment(&spec, &BTreeMap::from([(name.clone(), String::new())])).unwrap();
+        unsafe { std::env::remove_var(&name) };
+        assert_eq!(inherited["REQUIRED"], "daemon-value");
+        assert_eq!(supplied["REQUIRED"], "");
+    }
+
+    #[test]
+    fn malformed_request_error_does_not_echo_dotenv_value() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (signal, _signal_write) = UnixStream::pair().unwrap();
+        let (_shutdown_read, shutdown) = UnixStream::pair().unwrap();
+        client.write_all(b"{\"version\":1,\"operation\":{\"type\":\"deploy\",\"yaml\":{\"yaml\":\"x\",\"dotenv\":{\"SECRET\":123456789}}}}\n").unwrap();
+        let error = handle_client(server, signal.as_raw_fd(), shutdown, &Mutex::new(None)).unwrap_err();
+        assert!(!error.to_string().contains("123456789"));
     }
 
     #[test]
