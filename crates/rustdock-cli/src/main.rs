@@ -83,11 +83,12 @@ app:
 #   domain: api.example.com
 #   tls: automatic
 
-# Fitur berikut belum dijalankan oleh deployment dan tidak didukung.
-# Strategi deployment dan cara rollback saat deployment gagal.
+# Pulihkan deployment sebelumnya jika penggantian gagal.
+# Tanpa opsi ini, rollback hanya dijalankan secara manual.
 # deploy:
-#   strategy: blue-green
 #   rollback: automatic
+
+# Fitur berikut belum didukung saat deployment.
 
 # Interval pemantauan dan ambang alert penggunaan CPU dan memory.
 # watch:

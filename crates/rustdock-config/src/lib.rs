@@ -70,7 +70,11 @@ fn deserialize_healthcheck<'de, D: serde::Deserializer<'de>>(deserializer: D) ->
 struct Resources { memory: Option<String>, cpu: Option<f64> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Deploy { strategy: Option<String>, rollback: Option<String> }
+struct Deploy {
+    strategy: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    rollback: Option<String>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route { domain: Option<String>, tls: Option<String> }
@@ -128,6 +132,10 @@ fn deserialize_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
         fn visit_string<E: serde::de::Error>(self, value: String) -> Result<String, E> { Ok(value) }
     }
     deserializer.deserialize_any(StringVisitor)
+}
+
+fn deserialize_optional_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    deserialize_string(deserializer).map(Some)
 }
 
 fn deserialize_environment<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, EnvironmentValue>, D::Error> {
@@ -247,6 +255,8 @@ pub struct Deployment {
     pub volumes: Vec<VolumeSpec>,
     #[serde(default)]
     pub healthcheck: Option<HealthCheck>,
+    #[serde(default)]
+    pub automatic_rollback: bool,
 }
 
 // Convert a decimal quantity exactly, rejecting fractional bytes and overflow.
@@ -300,10 +310,8 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
             }
         }
         if let Some(deploy) = root.get(&serde_yaml::Value::String("deploy".into())).and_then(serde_yaml::Value::as_mapping) {
-            for field in ["strategy", "rollback"] {
-                if deploy.contains_key(&serde_yaml::Value::String(field.into())) {
-                    return Err(Box::new(invalid(&format!("deploy.{field}"), "is not supported for deployment")));
-                }
+            if deploy.contains_key(&serde_yaml::Value::String("strategy".into())) {
+                return Err(Box::new(invalid("deploy.strategy", "is not supported for deployment")));
             }
         }
     }
@@ -324,7 +332,7 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
         }
     }
     let healthcheck = config.app.healthcheck.as_ref().map(HealthCheckConfig::validated).transpose()?;
-    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes, healthcheck })
+    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes, healthcheck, automatic_rollback: config.deploy.and_then(|d| d.rollback).is_some() })
 }
 
 fn invalid(field: &str, expected: &str) -> ConfigError {
@@ -649,12 +657,17 @@ mod tests {
                 assert!(deployment_from_str(&format!("{MINIMAL}{section}: {value}\n")).is_err(), "{section}: {value}");
             }
         }
-        for field in ["strategy", "rollback"] {
-            for value in ["null", "automatic"] {
-                assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{{field}: {value}}}\n")).is_err(), "{field}: {value}");
-            }
+        for value in ["null", "automatic", "blue-green"] {
+            assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{strategy: {value}}}\n")).is_err(), "strategy: {value}");
         }
-        assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{}}\n")).is_ok());
+        assert!(!deployment_from_str(MINIMAL).unwrap().automatic_rollback);
+        assert!(!deployment_from_str(&format!("{MINIMAL}deploy: {{}}\n")).unwrap().automatic_rollback);
+        assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{rollback: automatic}}\n")).unwrap().automatic_rollback);
+        for value in ["null", "manual", "true", "123", "{}", "[]"] {
+            let text = format!("{MINIMAL}deploy: {{rollback: {value}}}\n");
+            assert!(deployment_from_str(&text).is_err(), "rollback: {value}");
+            assert!(validate(&text).is_err(), "rollback: {value}");
+        }
     }
 
     #[test]

@@ -52,9 +52,9 @@ Saat deployment berjalan, CLI menampilkan tahapan dan progres pull Docker secara
 
 `app.port` adalah port TCP container dan juga port host; binding hanya pada `127.0.0.1`, sehingga akses publik memerlukan reverse proxy atau pengaturan jaringan tambahan. `resources.memory` dan `resources.cpu` diterapkan sebagai batas Docker jika disediakan.
 
-Deployment memakai strategi replace dan menyebabkan downtime. Container sebelumnya yang berhasil disimpan untuk rollback manual; jika deployment baru gagal, aplikasi dapat tetap offline sampai dipulihkan. Status running tidak menjamin aplikasi sehat atau siap menerima trafik.
+Deployment memakai strategi replace dan menyebabkan downtime. Container sebelumnya disimpan untuk rollback; jika deployment baru gagal, aplikasi dapat tetap offline sampai dipulihkan. Status running tidak menjamin aplikasi siap menerima trafik.
 
-Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti blue-green, rollback otomatis, watch, vault, stress, dan logs.
+Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti blue-green, watch, vault, stress, dan logs.
 
 ## Rollback deployment
 
@@ -62,11 +62,20 @@ Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdoc
 rustdock rollback <app>
 ```
 
-Rollback mengaktifkan container deployment sebelumnya yang disimpan, termasuk image dan environment lamanya, tanpa membaca ulang `.env`. Container aktif dihentikan saat perpindahan, sehingga terjadi downtime. Health check dan route sebelumnya dipulihkan jika tersedia. Belum ada rollback otomatis atau blue-green.
+Rollback mengaktifkan container deployment sebelumnya yang disimpan, termasuk image dan environment lamanya, tanpa membaca ulang `.env`. Container aktif dihentikan saat perpindahan, sehingga terjadi downtime. Health check dijalankan ulang dan route dipulihkan. Blue-green belum didukung.
+
+Untuk mencoba pemulihan otomatis saat penggantian container gagal:
+
+```yaml
+deploy:
+  rollback: automatic
+```
+
+Tanpa opsi itu, rollback tetap manual. Jika container baru gagal berjalan, tidak lolos health check, atau route gagal diterapkan, RustDock mencoba memulihkan versi sebelumnya satu kali apabila identitas container dan kondisi routing bisa diverifikasi. Gagal validasi atau pull sebelum penggantian tidak memicu rollback. `rustdock deploy` tetap keluar dengan kode bukan nol meskipun rollback berhasil.
 
 RustDock mempertahankan satu deployment sebelumnya setelah deployment berhasil; rollback belum tersedia pada deployment pertama. Image dan volume tidak dihapus otomatis. **Isi volume dan migrasi database tidak ikut di-rollback**: pastikan aplikasi versi lama kompatibel dengan data saat ini.
 
-Jika deployment, rollback, atau pembaruan route terputus, periksa pesan error dan kondisi container sebelum mengambil tindakan. Jangan menghapus atau mengganti nama container RustDock secara manual tanpa memahami kondisi jurnal; perubahan parsial dapat memerlukan pemeriksaan lebih lanjut.
+Jika daemon sedang berhenti atau state tidak bisa dipastikan, RustDock tidak memulai rollback otomatis. Periksa log daemon, `rustdock ps`, dan jurnal `deployments/deployments.json` di direktori state. Jalankan rollback manual jika log menunjukkan kandidat yang dapat diperiksa identitasnya. Jangan menghapus atau mengganti nama container ketika kondisi jurnal dan route belum jelas.
 
 ## Health check HTTP
 
@@ -80,7 +89,7 @@ Tambahkan health check opsional di bawah `app`:
     retries: 15
 ```
 
-Daemon memeriksa `http://127.0.0.1:<app.port><path>`; hanya respons HTTP 2xx yang dianggap sehat, dan redirect tidak diikuti. Tanpa health check, deployment berhasil jika container berjalan. Dengan health check, deployment menunggu probe berhasil sebelum menerapkan route. Jika gagal, container baru tetap ada untuk diperiksa dan aplikasi dapat offline; rollback otomatis belum tersedia.
+Daemon memeriksa `http://127.0.0.1:<app.port><path>`; hanya respons HTTP 2xx yang dianggap sehat, dan redirect tidak diikuti. Tanpa health check, deployment berhasil jika container berjalan. Dengan health check, deployment menunggu probe berhasil sebelum menerapkan route. Jika probe gagal, container baru tetap ada untuk diperiksa kecuali rollback berhasil memulihkan versi lama.
 
 Nilai di atas adalah default. Interval dan timeout harus positif; interval maksimal 60 detik, timeout maksimal 5 detik, dan retries 1–60. Total batas timeout probe dan jeda adalah `retries × timeout + (retries - 1) × interval`, tidak lebih dari 300 detik; waktu pemeriksaan Docker tidak termasuk dalam perhitungan tersebut.
 

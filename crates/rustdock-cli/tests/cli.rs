@@ -107,7 +107,9 @@ fn init_creates_valid_file_without_overwriting() {
     fs::write(&path, "konten pengguna\n").unwrap();
     assert_error(&dir.run(&["init"]));
     assert_eq!(fs::read_to_string(path).unwrap(), "konten pengguna\n");
-    assert!(template.contains("belum dijalankan"));
+    assert!(!rustdock_config::deployment_from_str(&template).unwrap().automatic_rollback);
+    let with_rollback = template.replace("# deploy:\n#   rollback: automatic", "deploy:\n  rollback: automatic");
+    assert!(rustdock_config::deployment_from_str(&with_rollback).unwrap().automatic_rollback);
 }
 
 #[test]

@@ -272,7 +272,7 @@ impl Docker {
         Ok(Deployment {
             name: app.to_owned(), image: inspected["Image"].as_str().unwrap_or("").to_owned(),
             port, memory: None, cpu: None, route: None, environment: BTreeMap::new(),
-            volumes: Vec::new(), healthcheck,
+            volumes: Vec::new(), healthcheck, automatic_rollback: false,
         })
     }
 
@@ -284,7 +284,7 @@ impl Docker {
     fn rollback(&self, app: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> {
         let previous = self.slot(app, "-previous")?.ok_or_else(|| io::Error::other("no previous deployment available"))?;
         let metadata = self.metadata(app, &previous.1)?;
-        let Some(active) = self.slot(app, "")? else { return self.recover(app, progress) };
+        let Some(active) = self.slot(app, "")? else { return self.recover(app, &previous.0, progress) };
         if self.slot(app, "-old")?.is_some() || self.slot(app, "-failed")?.is_some() || self.slot(app, "-swap")?.is_some() {
             return Err(io::Error::other("unfinished deployment requires recovery").into());
         }
@@ -300,8 +300,11 @@ impl Docker {
         Ok(metadata)
     }
 
-    fn recover(&self, app: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> {
+    fn recover(&self, app: &str, expected_id: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> {
         let previous = self.slot(app, "-previous")?.ok_or_else(|| io::Error::other("no previous deployment available for recovery"))?;
+        if previous.0 != expected_id {
+            return Err(io::Error::other("previous container identity changed before recovery").into());
+        }
         let metadata = self.metadata(app, &previous.1)?;
         let active = self.slot(app, "")?;
         let old = self.slot(app, "-old")?;
@@ -670,7 +673,9 @@ pub fn rollback_available(name: &str) -> Result<bool> { Ok(Docker::new().slot(na
 pub fn rollback(name: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> { Docker::new().rollback(name, progress) }
 
 /// Recover a failed deployment while retaining its failed container.
-pub fn recover(name: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> { Docker::new().recover(name, progress) }
+pub fn recover(name: &str, expected_id: &str, progress: &mut dyn FnMut(&str)) -> Result<Deployment> {
+    Docker::new().recover(name, expected_id, progress)
+}
 
 /// Finalize a healthy deployment or rollback.
 pub fn commit(name: &str) -> Result<()> { Docker::new().commit(name) }
@@ -730,7 +735,7 @@ mod tests {
         fn calls(&self) -> String { fs::read_to_string(self.dir.join("args")).unwrap() }
     }
     impl Drop for Fake { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); } }
-    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None } }
+    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None, automatic_rollback: false } }
 
     #[test]
     fn previous_metadata_uses_legacy_port_without_exposing_environment() {
