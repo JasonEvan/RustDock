@@ -10,6 +10,7 @@ struct Fixture {
     config: Arc<Mutex<Value>>,
     reject: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    posts: Arc<std::sync::atomic::AtomicUsize>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Fixture {
@@ -24,6 +25,8 @@ impl Fixture {
         let config = Arc::new(Mutex::new(json!({"admin":{"listen":format!("unix/{}", socket.display())}})));
         let reject = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let post_count = posts.clone();
         let (c, r, s) = (config.clone(), reject.clone(), stop.clone());
         let worker = thread::spawn(move || {
             while !s.load(Ordering::Relaxed) {
@@ -47,6 +50,7 @@ impl Fixture {
                 };
                 if end == 0 { continue; }
                 let post = data.starts_with(b"POST ");
+                if post { post_count.fetch_add(1, Ordering::SeqCst); }
                 let rejected = post && r.swap(false, Ordering::SeqCst);
                 if post && !rejected { *c.lock().unwrap() = serde_json::from_slice(&data[end..end+length]).unwrap(); }
                 let body = if rejected { b"rejected".to_vec() } else if post { Vec::new() } else { serde_json::to_vec(&*c.lock().unwrap()).unwrap() };
@@ -58,7 +62,7 @@ impl Fixture {
         let lock = Router::open_file(&dir, "lock", libc::O_RDWR | libc::O_CREAT, 0o600).unwrap();
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
         let router = Router { dir, state_path: path.clone(), socket, routes: Routes::new(), _lock: lock, pending_recovery: false };
-        Self { path, router: Some(router), config, reject, stop, worker: Some(worker) }
+        Self { path, router: Some(router), config, reject, posts, stop, worker: Some(worker) }
     }
 }
 impl Drop for Fixture {
@@ -106,6 +110,36 @@ fn route_snapshots_follow_committed_changes() {
     router.remove("a").unwrap();
     assert_eq!(router.domain("a"), None);
     assert_eq!(router.route("a"), None);
+}
+#[test]
+fn verified_route_checks_live_config_without_mutation() {
+    let mut f = Fixture::new();
+    let router = f.router.as_mut().unwrap();
+    assert_eq!(router.verified_route("missing").unwrap(), None);
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+
+    router.apply("a", Some("one.example.com"), 3000).unwrap();
+    let posts = f.posts.load(Ordering::SeqCst);
+    assert_eq!(router.verified_route("a").unwrap(), Some(("one.example.com".into(), 3000)));
+    assert_eq!(router.verified_route("missing").unwrap(), None);
+
+    let committed = f.config.lock().unwrap().clone();
+    f.config.lock().unwrap()["apps"]["http"]["servers"]["rustdock"]["routes"][0]["handle"][0]["upstreams"][0]["dial"] = json!("127.0.0.1:3001");
+    let wrong = f.config.lock().unwrap().clone();
+    assert!(router.verified_route("a").is_err());
+    assert!(router.verified_route("missing").is_err());
+    assert_eq!(*f.config.lock().unwrap(), wrong);
+
+    *f.config.lock().unwrap() = json!({"admin":{"listen":format!("unix/{}", router.socket.display())}});
+    let bootstrap = f.config.lock().unwrap().clone();
+    assert!(router.verified_route("a").is_err());
+    assert_eq!(*f.config.lock().unwrap(), bootstrap);
+    assert_eq!(f.posts.load(Ordering::SeqCst), posts);
+
+    *f.config.lock().unwrap() = committed.clone();
+    router.write_json("journal.json", &Journal { previous: router.routes.clone(), config: committed.clone(), pending: committed }).unwrap();
+    assert!(router.verified_route("a").is_err());
+    assert_eq!(f.posts.load(Ordering::SeqCst), posts);
 }
 #[test]
 fn restores_routes_after_caddy_restarts_with_bootstrap() {

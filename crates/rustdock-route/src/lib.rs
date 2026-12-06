@@ -193,6 +193,17 @@ impl Router {
     pub fn route(&self, name: &str) -> Option<(String, u16)> {
         self.routes.get(name).map(|route| (route.domain.clone(), route.port))
     }
+    pub fn verified_route(&self, name: &str) -> Result<Option<(String, u16)>> {
+        if self.pending_recovery || Self::read_json::<Journal>(&self.dir, "journal.json")?.is_some() {
+            return Err(error("routing recovery is required; restart the daemon to recover the journal"));
+        }
+        let current = self.current()?;
+        let bootstrap = json!({"admin":{"listen":format!("unix/{}", self.socket.display())}});
+        if current != self.config(&self.routes) && !(self.routes.is_empty() && current == bootstrap) {
+            return Err(error("Caddy configuration differs from the committed routing state"));
+        }
+        Ok(self.route(name))
+    }
     pub fn preflight(&mut self, name: &str, domain: Option<&str>, _port: u16) -> Result<()> {
         if self.pending_recovery { return Err(error("routing recovery is required; restart the daemon to recover the journal")); }
         if let Some(domain) = domain {

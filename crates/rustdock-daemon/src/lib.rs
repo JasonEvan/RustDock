@@ -1,8 +1,9 @@
 //! Local daemon and its IPC client.
 
+mod blue_green;
 mod state;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
@@ -377,7 +378,10 @@ fn session_cancelled(socket: RawFd, signal: RawFd) -> bool {
 
 type Routing = Mutex<Option<rustdock_route::Router>>;
 
-type Starting = Mutex<HashSet<String>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activity { Starting, Candidate }
+
+type Starting = Mutex<BTreeMap<String, Activity>>;
 
 struct StartingGuard<'a> {
     starting: &'a Starting,
@@ -386,7 +390,15 @@ struct StartingGuard<'a> {
 
 impl<'a> StartingGuard<'a> {
     fn new(starting: &'a Starting, name: &str) -> Self {
-        starting.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+        Self::register(starting, name, Activity::Starting)
+    }
+
+    fn candidate(starting: &'a Starting, name: &str) -> Self {
+        Self::register(starting, name, Activity::Candidate)
+    }
+
+    fn register(starting: &'a Starting, name: &str, activity: Activity) -> Self {
+        starting.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), activity);
         Self { starting, name: name.to_owned() }
     }
 }
@@ -404,12 +416,24 @@ fn shutdown_requested(signal: RawFd) -> bool {
 
 fn wait_for_health(spec: &rustdock_config::Deployment, signal: RawFd, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
     let Some(check) = &spec.healthcheck else { return Ok(()); };
+    wait_for_probe(check, spec.port, signal, progress, &|| {
+        rustdock_deploy::is_running(&spec.name).map_err(|e| e.to_string())
+    })
+}
+
+fn wait_for_probe(
+    check: &rustdock_config::HealthCheck,
+    port: u16,
+    signal: RawFd,
+    progress: &mut dyn FnMut(&str),
+    is_running: &dyn Fn() -> Result<bool, String>,
+) -> Result<(), String> {
     for attempt in 1..=check.retries {
         if shutdown_requested(signal) {
             return Err("daemon shutdown requested during health check".into());
         }
         progress(&format!("Health check attempt {attempt}/{}...\n", check.retries));
-        match rustdock_deploy::is_running(&spec.name) {
+        match is_running() {
             Ok(true) => {}
             Ok(false) => return Err("container stopped during health check".into()),
             Err(e) => return Err(format!("checking container state failed: {e}")),
@@ -418,7 +442,6 @@ fn wait_for_health(spec: &rustdock_config::Deployment, signal: RawFd, progress: 
         // not have to wait for a slow HTTP endpoint to reach that deadline.
         let (tx, rx) = mpsc::sync_channel(1);
         let path = check.path.clone();
-        let port = spec.port;
         let timeout = Duration::from_millis(check.timeout_ms);
         thread::spawn(move || { let _ = tx.send(rustdock_watch::probe(port, &path, timeout)); });
         loop {
@@ -446,7 +469,12 @@ fn wait_for_health(spec: &rustdock_config::Deployment, signal: RawFd, progress: 
 }
 
 fn list_with_health(starting: &Starting) -> Result<String, String> {
-    let containers = rustdock_deploy::list_info().map_err(|e| e.to_string())?;
+    let journal = state::snapshot().map_err(|e| e.to_string())?;
+    let selected = journal.iter().filter_map(|(name, app)| {
+        let cutover = app.cutover.as_ref()?;
+        (cutover.phase == state::CutoverPhase::Committed).then_some((name.as_str(), cutover.target_id.as_deref()?))
+    }).collect();
+    let containers = rustdock_deploy::list_selected(&selected).map_err(|e| e.to_string())?;
     let active = starting.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let health: Vec<Mutex<&str>> = (0..containers.len()).map(|_| Mutex::new("unhealthy")).collect();
     let next = AtomicUsize::new(0);
@@ -455,7 +483,7 @@ fn list_with_health(starting: &Starting) -> Result<String, String> {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(container) = containers.get(index) else { break; };
-                let state = if active.contains(&container.name) {
+                let state = if active.get(&container.name) == Some(&Activity::Starting) {
                     "starting"
                 } else if !container.running {
                     "stopped"
@@ -475,7 +503,14 @@ fn list_with_health(starting: &Starting) -> Result<String, String> {
     let mut output = String::from("NAME\tIMAGE\tSTATUS\tHEALTH\tPORTS\n");
     for (container, state) in containers.iter().zip(health) {
         let state = state.into_inner().unwrap_or_else(|e| e.into_inner());
-        output.push_str(&format!("rustdock-{}\t{}\t{}\t{}\t{}\n", container.name, container.image, container.status, state, container.ports));
+        let activity = match journal.get(&container.name).and_then(|app| app.cutover.as_ref()).map(|tx| tx.phase) {
+            Some(state::CutoverPhase::Committed) => " (last verified target; cleanup pending)",
+            Some(state::CutoverPhase::Switching) => " (cutover pending; route not confirmed)",
+            _ if active.get(&container.name) == Some(&Activity::Candidate) => " (candidate testing)",
+            _ if journal.get(&container.name).is_some_and(|app| app.cutover.is_some()) => " (candidate interrupted)",
+            _ => "",
+        };
+        output.push_str(&format!("rustdock-{}\t{}\t{}{}\t{}\t{}\n", container.name, container.image, container.status, activity, state, container.ports));
     }
     Ok(output)
 }
@@ -516,14 +551,13 @@ fn restore_deployment(
             return Err("deployment identities changed; inspect containers and deployment journal before recovery".into());
         }
     }
-    let target = state.apps.get(name).and_then(|app| {
+    let mut target = state.apps.get(name).and_then(|app| {
         if recovery { app.active.clone() } else { app.previous.clone() }
     });
     let mut router = router_if_needed(routing, target.is_some())?;
-    let domain = target.as_ref().map(|r| r.domain.as_str());
-    let port = target.as_ref().map_or(previous.port, |r| r.port);
     if let Some(router) = router.as_deref_mut() {
-        router.preflight(name, domain, port).map_err(|e| format!("checking rollback route: {e}"))?;
+        router.preflight(name, target.as_ref().map(|r| r.domain.as_str()), target.as_ref().map_or(previous.port, |r| r.port))
+            .map_err(|e| format!("checking rollback route: {e}"))?;
     }
     if shutdown_requested(signal) {
         return Err("daemon shutdown requested before switching containers".into());
@@ -540,12 +574,22 @@ fn restore_deployment(
     });
     state.save().map_err(|e| format!("saving rollback journal: {e}"))?;
     let _starting = previous.healthcheck.as_ref().map(|_| StartingGuard::new(starting, name));
-    let restored = if recovery {
+    let mut restored = if recovery {
         rustdock_deploy::recover(name, &previous_id, progress)
     } else {
         rustdock_deploy::rollback(name, progress)
     }.map_err(|e| format!("switching containers: {e}"))?;
 
+    if restored.blue_green {
+        use rustdock_deploy::blue_green::{self as docker, Slot};
+        restored.port = docker::slot(name, Slot::Active).map_err(|e| e.to_string())?
+            .filter(|container| container.id == previous_id)
+            .and_then(|container| container.port).ok_or("restored container has no verified loopback port")?;
+        if let Some(route) = &mut target {
+            route.port = restored.port;
+        }
+        state.apps.get_mut(name).unwrap().pending.as_mut().unwrap().target = target.clone();
+    }
     state.phase(name, "health check")?;
     wait_for_health(&restored, signal, progress).map_err(|e| format!("checking restored container health: {e}"))?;
     if rustdock_deploy::active_id(name).map_err(|e| e.to_string())?.as_deref() != Some(&previous_id)
@@ -558,7 +602,8 @@ fn restore_deployment(
     }
     state.phase(name, "routing")?;
     if let Some(router) = router {
-        router.apply(name, domain, port).map_err(|e| format!("restoring route: {e}"))?;
+        router.apply(name, target.as_ref().map(|r| r.domain.as_str()), target.as_ref().map_or(restored.port, |r| r.port))
+            .map_err(|e| format!("restoring route: {e}"))?;
     }
     state.phase(name, "committing")?;
     rustdock_deploy::commit(name).map_err(|e| format!("committing rollback: {e}"))?;
@@ -625,7 +670,9 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                 (|| -> Result<String, String> {
                     rustdock_config::validate_app_name(&name).map_err(|e| e.to_string())?;
                     let mut state = state::State::open().map_err(|e| e.to_string())?;
-                    if action != "remove" || !state.apps.get(&name).and_then(|a| a.pending.as_ref()).is_some_and(|p| p.operation == "deploy" && p.phase == "failed") {
+                    if action != "remove" || !state.apps.get(&name).is_some_and(|a|
+                        a.cutover.is_none() && a.pending.as_ref().is_some_and(|p| p.operation == "deploy" && p.phase == "failed"))
+                    {
                         state.ensure_clean(&name)?;
                     }
                     if action == "remove" {
@@ -641,6 +688,25 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                         state.apps.remove(&name);
                         state.save().map_err(|e| e.to_string())?;
                         Ok(result)
+                    } else if action == "restart" {
+                        let router = router_if_needed(&mut guard, false)?;
+                        let provisioned = router.as_deref().and_then(|r| r.route(&name));
+                        if let (Some(router), Some((domain, port))) = (router, provisioned) {
+                            router.preflight(&name, Some(&domain), port).map_err(|e| e.to_string())?;
+                            let result = rustdock_deploy::lifecycle(&action, &name).map_err(|e| e.to_string())?;
+                            let live = rustdock_deploy::blue_green::slot(&name, rustdock_deploy::blue_green::Slot::Active)
+                                .map_err(|e| format!("container restarted, but port inspection failed: {e}"))?
+                                .and_then(|c| c.port).ok_or("container restarted, but no loopback binding was verified")?;
+                            if live != port {
+                                router.apply(&name, Some(&domain), live).map_err(|e| format!("container restarted, but route update failed: {e}"))?;
+                                let app = state.apps.entry(name.clone()).or_default();
+                                app.active = Some(state::Route { domain, port: live });
+                                state.save().map_err(|e| e.to_string())?;
+                            }
+                            Ok(result)
+                        } else {
+                            rustdock_deploy::lifecycle(&action, &name).map_err(|e| e.to_string())
+                        }
                     } else {
                         rustdock_deploy::lifecycle(&action, &name).map_err(|e| e.to_string())
                     }
@@ -669,8 +735,22 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                     }
                     true
                 };
-                rustdock_deploy::logs(&name, tail, follow, &mut progress, &cancelled)
-                    .map(|()| String::new()).map_err(|e| e.to_string())
+                match state::snapshot() {
+                    Ok(journal) => {
+                        let cutover = journal.get(&name).and_then(|app| app.cutover.as_ref());
+                        let result = match cutover {
+                            Some(tx) if tx.phase == state::CutoverPhase::Committed => match tx.target_id.as_deref() {
+                                Some(id) => rustdock_deploy::logs_for_cutover(&name, id, tail, follow, &mut progress, &cancelled),
+                                None => Err(io::Error::other("cutover journal has no verified log target").into()),
+                            },
+                            Some(tx) if tx.phase == state::CutoverPhase::Switching =>
+                                Err(io::Error::other("cutover route is not confirmed; inspect Docker container logs by ID").into()),
+                            _ => rustdock_deploy::logs(&name, tail, follow, &mut progress, &cancelled),
+                        };
+                        result.map(|()| String::new()).map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
             }
             Operation::Deploy { yaml, dotenv } => match rustdock_config::deployment_from_str(&yaml) {
                 Err(e) => Err(e.to_string()),
@@ -699,6 +779,10 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                         }
                         let mut state = state::State::open().map_err(|e| e.to_string())?;
                         state.ensure_clean(&spec.name)?;
+                        if spec.blue_green {
+                            let router = router_if_needed(&mut guard, true)?.ok_or("blue-green requires Caddy")?;
+                            return blue_green::deploy(&spec, &environment, &mut state, router, (signal, starting, &mut progress));
+                        }
                         let mut router = router_if_needed(&mut guard, spec.route.is_some())?;
                         if let Some(router) = router.as_deref_mut() {
                             router.preflight(&spec.name, spec.route.as_deref(), spec.port).map_err(|e| e.to_string())?;
@@ -778,6 +862,11 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                 (|| -> Result<String, String> {
                     rustdock_config::validate_app_name(&name).map_err(|e| e.to_string())?;
                     let mut state = state::State::open().map_err(|e| e.to_string())?;
+                    if state.apps.get(&name).is_some_and(|app| app.cutover.is_some()) {
+                        let router = router_if_needed(&mut guard, true)?.ok_or("cutover recovery requires Caddy")?;
+                        blue_green::reconcile(&mut state, router, &name)?;
+                        return Ok(format!("Reconciled interrupted cutover for {name}; check route and application status"));
+                    }
                     let recovery = match state.apps.get(&name).and_then(|a| a.pending.as_ref()) {
                         Some(p) if p.operation == "deploy" && matches!(p.phase.as_str(), "failed" | "deploying" | "health check" | "routing" | "deployment error") => {
                             if !recovery_candidate(&name, p)? {
@@ -788,6 +877,13 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                         Some(_) => { state.ensure_clean(&name)?; false },
                         None => false,
                     };
+                    if !recovery && state.apps.get(&name).is_some_and(|app| app.previous.is_some()) {
+                        let router = router_if_needed(&mut guard, true)?.ok_or("rollback route requires Caddy")?;
+                        if blue_green::rollback(&name, &mut state, router, (signal, starting, &mut progress))? {
+                            return Ok(format!("Rolled back {name} using blue-green"));
+                        }
+                        progress("Using replace rollback; the application may be briefly offline.\n");
+                    }
                     restore_deployment(&name, recovery, &mut state, &mut guard, (signal, starting), &mut progress)
                         .map_err(|e| format!("{e}; inspect deployment journal and containers"))?;
                     Ok(format!("Rolled back {name}"))
@@ -804,7 +900,7 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
 
 fn serve(listener: &UnixListener, signal: RawFd, shutdown: &UnixStream, router: Option<rustdock_route::Router>) -> io::Result<()> {
     let deployment = Arc::new(Mutex::new(router));
-    let starting = Arc::new(Mutex::new(HashSet::new()));
+    let starting = Arc::new(Starting::default());
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     let result = loop {
         match wait_ready(listener.as_raw_fd(), libc::POLLIN, Some(signal), None) {
@@ -889,11 +985,23 @@ pub fn start(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error
             }
         }
         let signals = Signals::new().map_err(|e| context("installing signal handlers", e))?;
-        let router = if rustdock_route::Router::has_state().map_err(|e| io::Error::other(e.to_string()))? {
-            Some(rustdock_route::Router::open().map_err(|e| io::Error::other(e.to_string()))?)
-        } else {
-            None
-        };
+        let mut state = state::State::open()?;
+        let pending: Vec<_> = state.apps.iter().filter(|(_, app)| app.cutover.is_some()).map(|(name, _)| name.clone()).collect();
+        let mut router = None;
+        match router_if_needed(&mut router, !pending.is_empty()) {
+            Ok(Some(router)) => {
+                for name in pending {
+                    match blue_green::reconcile(&mut state, router, &name) {
+                        Ok(()) => eprintln!("Reconciled interrupted blue-green cutover for {name}"),
+                        Err(e) => eprintln!("Interrupted blue-green cutover for {name}: {e}. Containers preserved; inspect Docker, Caddy and the deployment journal."),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) if pending.is_empty() => return Err(io::Error::other(e).into()),
+            Err(e) => eprintln!("Could not reconcile interrupted blue-green cutovers for {}: {e}. Containers preserved; fix Caddy and restart the daemon.", pending.join(", ")),
+        }
+        drop(state);
         if runtime.socket_stat()?.is_some() {
             runtime.remove_socket().map_err(|e| context("removing stale daemon socket", e))?;
         }
@@ -947,7 +1055,7 @@ pub fn start_background(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::e
     let mut child = command.spawn().map_err(|e| context("spawning daemon", e))?;
     drop(child_channel);
     let outcome = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let message = read_message(&mut parent, None, Instant::now() + TIMEOUT)
+        let message = read_message(&mut parent, None, Instant::now() + Duration::from_secs(30))
             .map_err(|e| context("waiting for daemon startup", e))?;
         let response: Response = serde_json::from_slice(&message)?;
         if response.version != VERSION {
@@ -1122,16 +1230,16 @@ fn read_logs(stream: &mut UnixStream, progress: &mut dyn FnMut(&[u8]) -> bool) -
 mod tests {
     #[test]
     fn starting_state_is_scoped_to_each_deployment() {
-        let starting = Mutex::new(HashSet::new());
+        let starting = Starting::default();
         let first = StartingGuard::new(&starting, "first");
         {
             let _second = StartingGuard::new(&starting, "second");
             let active = starting.lock().unwrap();
-            assert!(active.contains("first"));
-            assert!(active.contains("second"));
+            assert!(active.contains_key("first"));
+            assert!(active.contains_key("second"));
         }
-        assert!(!starting.lock().unwrap().contains("second"));
-        assert!(starting.lock().unwrap().contains("first"));
+        assert!(!starting.lock().unwrap().contains_key("second"));
+        assert!(starting.lock().unwrap().contains_key("first"));
         drop(first);
         assert!(starting.lock().unwrap().is_empty());
     }
@@ -1222,7 +1330,7 @@ mod tests {
         let (signal, _signal_write) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         let (_shutdown_read, shutdown) = UnixStream::pair().unwrap();
-        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), shutdown, &Mutex::new(None), &Mutex::new(HashSet::new())));
+        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), shutdown, &Mutex::new(None), &Starting::default()));
         send_json(&mut client, &request, None, Instant::now() + TIMEOUT).unwrap();
         let bytes = read_message(&mut client, None, Instant::now() + TIMEOUT).unwrap();
         worker.join().unwrap().unwrap();
@@ -1316,7 +1424,7 @@ mod tests {
         let (signal, _signal_write) = UnixStream::pair().unwrap();
         let (_shutdown_read, shutdown) = UnixStream::pair().unwrap();
         client.write_all(b"{\"version\":1,\"operation\":{\"type\":\"deploy\",\"yaml\":{\"yaml\":\"x\",\"dotenv\":{\"SECRET\":123456789}}}}\n").unwrap();
-        let error = handle_client(server, signal.as_raw_fd(), shutdown, &Mutex::new(None), &Mutex::new(HashSet::new())).unwrap_err();
+        let error = handle_client(server, signal.as_raw_fd(), shutdown, &Mutex::new(None), &Starting::default()).unwrap_err();
         assert!(!error.to_string().contains("123456789"));
     }
 
@@ -1325,7 +1433,7 @@ mod tests {
         let (_stalled_client, stalled_server) = UnixStream::pair().unwrap();
         let (signal, mut signal_write) = UnixStream::pair().unwrap();
         let (_shutdown_read, shutdown) = UnixStream::pair().unwrap();
-        let worker = thread::spawn(move || handle_client(stalled_server, signal.as_raw_fd(), shutdown, &Mutex::new(None), &Mutex::new(HashSet::new())));
+        let worker = thread::spawn(move || handle_client(stalled_server, signal.as_raw_fd(), shutdown, &Mutex::new(None), &Starting::default()));
         let response = exchange(Request { version: VERSION, operation: Operation::Status });
         assert!(response.result.is_ok());
         signal_write.write_all(b"x").unwrap();
@@ -1339,7 +1447,7 @@ mod tests {
         let (mut shutdown, shutdown_writer) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         shutdown.set_nonblocking(true).unwrap();
-        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), shutdown_writer, &Mutex::new(None), &Mutex::new(HashSet::new())));
+        let worker = thread::spawn(move || handle_client(server, signal.as_raw_fd(), shutdown_writer, &Mutex::new(None), &Starting::default()));
         send_json(&mut client, &Request { version: VERSION, operation: Operation::Stop }, None, Instant::now() + TIMEOUT).unwrap();
         let response: Response = serde_json::from_slice(&read_message(&mut client, None, Instant::now() + TIMEOUT).unwrap()).unwrap();
         assert!(response.result.is_ok());

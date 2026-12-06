@@ -83,6 +83,11 @@ app:
 #   domain: api.example.com
 #   tls: automatic
 
+# Strategi default adalah replace. Blue-green memerlukan healthcheck dan route,
+# serta tidak mendukung volumes.
+# deploy:
+#   strategy: blue-green
+#
 # Pulihkan deployment sebelumnya jika penggantian gagal.
 # Tanpa opsi ini, rollback hanya dijalankan secara manual.
 # deploy:

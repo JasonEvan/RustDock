@@ -12,6 +12,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
+pub mod blue_green;
+
 type Result<T, E = Box<dyn Error + Send + Sync>> = std::result::Result<T, E>;
 
 const OWNER_LABEL: &str = "rustdock.owner";
@@ -20,6 +22,7 @@ const OWNER: &str = "rustdock";
 const VOLUME_LABEL: &str = "rustdock.volume";
 const HEALTHCHECK_LABEL: &str = "rustdock.healthcheck";
 const PORT_LABEL: &str = "rustdock.port";
+const BLUE_GREEN_LABEL: &str = "rustdock.blue_green";
 
 /// Information about an owned application container.
 #[derive(Debug)]
@@ -273,6 +276,7 @@ impl Docker {
             name: app.to_owned(), image: inspected["Image"].as_str().unwrap_or("").to_owned(),
             port, memory: None, cpu: None, route: None, environment: BTreeMap::new(),
             volumes: Vec::new(), healthcheck, automatic_rollback: false,
+            blue_green: labels[BLUE_GREEN_LABEL].as_str() == Some("true"),
         })
     }
 
@@ -351,6 +355,14 @@ impl Docker {
         if !matches!(action, "stop" | "restart" | "remove") {
             return Err(io::Error::other(format!("unknown lifecycle action {action}")).into());
         }
+        if action == "remove" && self.slot(name, "")?.is_none() {
+            let candidate = self.slot(name, "-candidate")?.ok_or_else(|| io::Error::other(format!("container rustdock-{name} not found")))?;
+            if candidate.1["State"]["Running"].as_bool() != Some(false) {
+                return Err(io::Error::other("retained container is not stopped").into());
+            }
+            self.command(["rm", &candidate.0])?;
+            return Ok(format!("Removed {name}"));
+        }
         let (id, inspected) = self.owned_container(name)?;
         let running = inspected["State"]["Running"].as_bool()
             .ok_or_else(|| io::Error::other(format!("docker inspect did not report running state for {id}")))?;
@@ -359,7 +371,7 @@ impl Docker {
             "remove" if running => return Err(io::Error::other(format!("container {name} is running; stop it before removing")).into()),
             "remove" => {
                 let mut retained = Vec::new();
-                for suffix in ["-previous", "-old", "-swap", "-failed"] {
+                for suffix in ["-previous", "-old", "-swap", "-failed", "-candidate"] {
                     if let Some((retained_id, state)) = self.slot(name, suffix)? {
                         if state["State"]["Running"].as_bool() != Some(false) {
                             return Err(io::Error::other("retained container is not stopped").into());
@@ -377,11 +389,15 @@ impl Docker {
 
     fn logs(&self, name: &str, tail: u64, follow: bool, progress: &mut dyn FnMut(&[u8]) -> bool, cancelled: &dyn Fn() -> bool) -> Result<()> {
         let (id, _) = self.owned_container(name)?;
+        self.stream_logs(&id, tail, follow, progress, cancelled)
+    }
+
+    fn stream_logs(&self, id: &str, tail: u64, follow: bool, progress: &mut dyn FnMut(&[u8]) -> bool, cancelled: &dyn Fn() -> bool) -> Result<()> {
         if cancelled() { return Ok(()); }
         let mut command = Command::new(&self.executable);
         command.args(["logs", "--tail", &tail.to_string()]);
         if follow { command.arg("--follow"); }
-        let mut child = command.arg(&id).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut child = command.arg(id).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         let mut fds = [
@@ -453,16 +469,7 @@ impl Docker {
     }
 
     fn deploy_inner(&self, spec: &Deployment, environment: &BTreeMap<String, String>, progress: &mut dyn FnMut(&str)) -> Result<String> {
-        // Validate and create the private file before changing a running deployment.
-        let env_file = if environment.is_empty() { None } else { Some(EnvFile::new(environment)?) };
-        progress("Pulling image...\n");
-        if environment.is_empty() {
-            self.pull(&spec.image, progress)?;
-        } else {
-            // Docker output may contain secrets split across chunks.
-            self.pull(&spec.image, &mut |_| {}).map_err(|_| io::Error::other("docker pull failed"))?;
-        }
-        self.prepare_volumes(spec)?;
+        let env_file = self.prepare_run(spec, environment, progress)?;
         let name = format!("rustdock-{}", spec.name);
         progress("Checking existing containers for replacement...\n");
         let active = self.slot(&spec.name, "")?;
@@ -480,51 +487,62 @@ impl Docker {
             self.command(["rename", &id, &format!("rustdock-{}-previous", spec.name)])?;
         }
 
-        let mut args = vec!["run".to_owned(), "-d".into(), "--name".into(), name,
+        let id = self.run_container(spec, &name, false, env_file, progress)?;
+        Ok(format!("Deployed {} ({id})", spec.name))
+    }
+
+    fn prepare_run(&self, spec: &Deployment, environment: &BTreeMap<String, String>, progress: &mut dyn FnMut(&str)) -> Result<Option<EnvFile>> {
+        let env_file = if environment.is_empty() { None } else { Some(EnvFile::new(environment)?) };
+        progress("Pulling image...\n");
+        if environment.is_empty() {
+            self.pull(&spec.image, progress)?;
+        } else {
+            self.pull(&spec.image, &mut |_| {}).map_err(|_| io::Error::other("docker pull failed"))?;
+        }
+        self.prepare_volumes(spec)?;
+        Ok(env_file)
+    }
+
+    fn run_container(&self, spec: &Deployment, name: &str, dynamic: bool, env_file: Option<EnvFile>, progress: &mut dyn FnMut(&str)) -> Result<String> {
+        let binding = if dynamic { format!("127.0.0.1::{}", spec.port) } else { format!("127.0.0.1:{0}:{0}", spec.port) };
+        let mut args = vec!["run".to_owned(), "-d".into(), "--name".into(), name.to_owned(),
             "--label".into(), format!("{OWNER_LABEL}={OWNER}"),
             "--label".into(), format!("{APP_LABEL}={}", spec.name),
             "--label".into(), format!("{PORT_LABEL}={}", spec.port),
-            "-p".into(), format!("127.0.0.1:{0}:{0}", spec.port)];
+            "-p".into(), binding];
+        if dynamic { args.extend(["--label".into(), format!("{BLUE_GREEN_LABEL}=true")]); }
         if let Some(healthcheck) = &spec.healthcheck {
-            args.extend([
-                "--label".into(), format!("{HEALTHCHECK_LABEL}={}", serde_json::to_string(healthcheck)?),
-            ]);
+            args.extend(["--label".into(), format!("{HEALTHCHECK_LABEL}={}", serde_json::to_string(healthcheck)?)]);
         }
-        if let Some(memory) = &spec.memory {
-            args.extend(["--memory".into(), memory.clone()]);
-        }
-        if let Some(cpu) = spec.cpu {
-            args.extend(["--cpus".into(), cpu.to_string()]);
-        }
-        if let Some(file) = &env_file {
-            args.extend(["--env-file".into(), file.0.to_string_lossy().into_owned()]);
-        }
+        if let Some(memory) = &spec.memory { args.extend(["--memory".into(), memory.clone()]); }
+        if let Some(cpu) = spec.cpu { args.extend(["--cpus".into(), cpu.to_string()]); }
+        if let Some(file) = &env_file { args.extend(["--env-file".into(), file.0.to_string_lossy().into_owned()]); }
         for volume in &spec.volumes {
             args.extend(["--mount".into(), format!("type=volume,source=rustdock-{}-{},target={}", spec.name, volume.name, volume.mount)]);
         }
         args.push(spec.image.clone());
-        let start = || -> Result<String> {
-            progress("Starting the new container...\n");
-            // Docker may echo env-file contents on failure; never propagate its output.
-            let output = Command::new(&self.executable).args(&args).output()?;
-            drop(env_file);
-            if !output.status.success() {
-                return Err(io::Error::other(format!("docker run failed ({})", output.status)).into());
-            }
-            let id = String::from_utf8(output.stdout).map_err(|_| io::Error::other("docker run returned invalid output"))?;
-            let id = id.trim();
-            if id.is_empty() {
-                return Err(io::Error::other("docker run returned an empty container ID").into());
-            }
-            progress("Verifying the new container is running...\n");
-            let inspected = self.inspect(id)?;
-            match inspected["State"]["Running"].as_bool() {
-                Some(true) => Ok(format!("Deployed {} ({id})", spec.name)),
-                Some(false) => Err(io::Error::other(format!("container {id} is not running after deployment")).into()),
-                None => Err(io::Error::other(format!("docker inspect did not report running state for {id}")).into()),
-            }
-        };
-        start()
+        progress("Starting the new container...\n");
+        let output = Command::new(&self.executable).args(&args).output()?;
+        drop(env_file);
+        if !output.status.success() {
+            return Err(io::Error::other(format!("docker run failed ({})", output.status)).into());
+        }
+        let id = String::from_utf8(output.stdout).map_err(|_| io::Error::other("docker run returned invalid output"))?;
+        let id = id.trim();
+        if id.is_empty() || id.starts_with('-') {
+            return Err(io::Error::other("docker run returned an invalid container ID").into());
+        }
+        progress("Verifying the new container is running...\n");
+        let inspected = self.inspect(id)?;
+        if dynamic && inspected["Id"].as_str() != Some(id) {
+            return Err(io::Error::other("new container identity could not be verified").into());
+        }
+        match inspected["State"]["Running"].as_bool() {
+            Some(true) => {}
+            Some(false) => return Err(io::Error::other("new container is not running").into()),
+            None => return Err(io::Error::other("docker inspect did not report running state").into()),
+        }
+        Ok(id.to_owned())
     }
 
     fn list(&self) -> Result<String> {
@@ -536,6 +554,10 @@ impl Docker {
     }
 
     fn list_info(&self) -> Result<Vec<ContainerInfo>> {
+        self.list_selected(&BTreeMap::new())
+    }
+
+    fn list_selected(&self, selected: &BTreeMap<&str, &str>) -> Result<Vec<ContainerInfo>> {
         self.containers(true)?.iter().filter_map(|container| {
             let result = (|| -> Result<Option<ContainerInfo>> {
             let id = field(container, "ID")?;
@@ -553,7 +575,11 @@ impl Docker {
             let name = labels[APP_LABEL].as_str()
                 .ok_or_else(|| io::Error::other("docker inspect missing app label"))?;
             rustdock_config::validate_app_name(name).map_err(|_| io::Error::other("docker inspect contains an invalid app label"))?;
-            if !field(container, "Names")?.split(',').any(|candidate| candidate == format!("rustdock-{name}")) {
+            let selected = match selected.get(name) {
+                Some(&expected) => id == expected,
+                None => field(container, "Names")?.split(',').any(|candidate| candidate == format!("rustdock-{name}")),
+            };
+            if !selected {
                 return Ok(None);
             }
             let running = inspected["State"]["Running"].as_bool()
@@ -586,6 +612,9 @@ impl Docker {
                 }
                 _ => return Err(io::Error::other("docker inspect contains incomplete healthcheck metadata").into()),
             };
+            let port = if running && !inspected["NetworkSettings"]["Ports"].is_null() {
+                blue_green::container(&inspected)?.port
+            } else { port };
             Ok(Some(ContainerInfo {
                 name: name.to_owned(),
                 image: field(container, "Image")?.to_owned(),
@@ -695,6 +724,11 @@ pub fn list_info() -> Result<Vec<ContainerInfo>> {
     Docker::new().list_info()
 }
 
+/// Use journaled container IDs for applications with a verified cutover awaiting cleanup.
+pub fn list_selected(selected: &BTreeMap<&str, &str>) -> Result<Vec<ContainerInfo>> {
+    Docker::new().list_selected(selected)
+}
+
 /// Check the running state of an owned application container.
 pub fn is_running(name: &str) -> Result<bool> {
     Docker::new().is_running(name)
@@ -708,6 +742,20 @@ pub fn lifecycle(action: &str, name: &str) -> Result<String> {
 /// Stream both Docker log streams until completion or cancellation.
 pub fn logs(name: &str, tail: u64, follow: bool, progress: &mut dyn FnMut(&[u8]) -> bool, cancelled: &dyn Fn() -> bool) -> Result<()> {
     Docker::new().logs(name, tail, follow, progress, cancelled)
+}
+
+/// Stream logs for the journal's last verified target while its name is changing.
+pub fn logs_for_cutover(name: &str, id: &str, tail: u64, follow: bool, progress: &mut dyn FnMut(&[u8]) -> bool, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if id.is_empty() || id.starts_with('-') {
+        return Err(io::Error::other("invalid journaled container ID").into());
+    }
+    let docker = Docker::new();
+    let inspected = docker.inspect(id)?;
+    let labels = &inspected["Config"]["Labels"];
+    if inspected["Id"].as_str() != Some(id) || labels[OWNER_LABEL].as_str() != Some(OWNER) || labels[APP_LABEL].as_str() != Some(name) {
+        return Err(io::Error::other("journaled log target does not match the owned container").into());
+    }
+    docker.stream_logs(id, tail, follow, progress, cancelled)
 }
 
 #[cfg(test)]
@@ -735,7 +783,52 @@ mod tests {
         fn calls(&self) -> String { fs::read_to_string(self.dir.join("args")).unwrap() }
     }
     impl Drop for Fake { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); } }
-    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None, automatic_rollback: false } }
+    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None, automatic_rollback: false, blue_green: false } }
+
+    #[test]
+    fn list_info_uses_live_dynamic_host_port() {
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"abc","Names":"rustdock-app","Image":"image","Status":"Up","Ports":"49152"}' ;;
+inspect) echo '{"Id":"abc","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app","rustdock.port":"8080","rustdock.blue_green":"true"}},"State":{"Running":true},"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"49152"}]}}}' ;;
+esac"#);
+        assert_eq!(fake.docker.list_info().unwrap()[0].port, Some(49152));
+    }
+
+    #[test]
+    fn remove_candidate_only_requires_ownership_and_stopped_state() {
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"candidate","Names":"rustdock-app-candidate"}' ;;
+inspect) echo '{"Id":"candidate","Config":{"Labels":{"rustdock.owner":"rustdock","rustdock.app":"app"}},"State":{"Running":false}}' ;;
+esac"#);
+        fake.docker.lifecycle("remove", "app").unwrap();
+        assert!(fake.calls().lines().any(|line| line == "rm candidate"));
+        let foreign = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"candidate","Names":"rustdock-app-candidate"}' ;;
+inspect) echo '{"Id":"candidate","Config":{"Labels":{"rustdock.owner":"other","rustdock.app":"app"}},"State":{"Running":false}}' ;;
+esac"#);
+        assert!(foreign.docker.lifecycle("remove", "app").is_err());
+        assert!(!foreign.calls().lines().any(|line| line.starts_with("rm ")));
+    }
+
+    #[test]
+    fn staging_pull_failure_does_not_mutate_existing_containers() {
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"active","Names":"rustdock-app"}' ;;
+pull) exit 1 ;;
+esac"#);
+        assert!(blue_green::stage_with(&fake.docker, &spec(), &BTreeMap::new(), &mut |_| {}).is_err());
+        assert!(!fake.calls().lines().any(|line| ["run ", "stop ", "rename ", "rm "].iter().any(|prefix| line.starts_with(prefix))));
+    }
+
+    #[test]
+    fn staging_refuses_foreign_candidate() {
+        let fake = Fake::new(r#"case "$1" in
+ps) echo '{"ID":"foreign","Names":"rustdock-app-candidate"}' ;;
+inspect) echo '{"Id":"foreign","Config":{"Labels":{"rustdock.owner":"other","rustdock.app":"app"}}}' ;;
+esac"#);
+        assert!(blue_green::stage_with(&fake.docker, &spec(), &BTreeMap::new(), &mut |_| {}).is_err());
+        assert!(!fake.calls().lines().any(|line| line.starts_with("pull ") || line.starts_with("rm ")));
+    }
 
     #[test]
     fn previous_metadata_uses_legacy_port_without_exposing_environment() {

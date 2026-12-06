@@ -71,6 +71,7 @@ struct Resources { memory: Option<String>, cpu: Option<f64> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Deploy {
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
     strategy: Option<String>,
     #[serde(default, deserialize_with = "deserialize_optional_string")]
     rollback: Option<String>,
@@ -257,6 +258,8 @@ pub struct Deployment {
     pub healthcheck: Option<HealthCheck>,
     #[serde(default)]
     pub automatic_rollback: bool,
+    #[serde(default)]
+    pub blue_green: bool,
 }
 
 // Convert a decimal quantity exactly, rejecting fractional bytes and overflow.
@@ -309,11 +312,6 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
                 return Err(Box::new(invalid(section, "is not supported for deployment")));
             }
         }
-        if let Some(deploy) = root.get(&serde_yaml::Value::String("deploy".into())).and_then(serde_yaml::Value::as_mapping) {
-            if deploy.contains_key(&serde_yaml::Value::String("strategy".into())) {
-                return Err(Box::new(invalid("deploy.strategy", "is not supported for deployment")));
-            }
-        }
     }
     let config: Config = serde_yaml::from_value(value).map_err(|_| invalid("configuration", "invalid fields or values"))?;
     config.validate()?;
@@ -332,7 +330,8 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
         }
     }
     let healthcheck = config.app.healthcheck.as_ref().map(HealthCheckConfig::validated).transpose()?;
-    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes, healthcheck, automatic_rollback: config.deploy.and_then(|d| d.rollback).is_some() })
+    let blue_green = config.deploy.as_ref().and_then(|d| d.strategy.as_deref()) == Some("blue-green");
+    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes, healthcheck, automatic_rollback: config.deploy.and_then(|d| d.rollback).is_some(), blue_green })
 }
 
 fn invalid(field: &str, expected: &str) -> ConfigError {
@@ -488,7 +487,12 @@ impl Config {
             if let Some(v) = r.cpu { if !v.is_finite() || v <= 0.0 { return Err(invalid("resources.cpu", "must be a positive number")); } }
         }
         if let Some(d) = &self.deploy {
-            if d.strategy.as_deref().is_some_and(|v| v != "blue-green") { return Err(invalid("deploy.strategy", "must be blue-green")); }
+            if d.strategy.as_deref().is_some_and(|v| !matches!(v, "replace" | "blue-green")) { return Err(invalid("deploy.strategy", "must be replace or blue-green")); }
+            if d.strategy.as_deref() == Some("blue-green") {
+                if self.app.healthcheck.is_none() { return Err(invalid("app.healthcheck", "is required for blue-green deployments")); }
+                if self.route.is_none() { return Err(invalid("route", "is required for blue-green deployments")); }
+                if !self.app.volumes.is_empty() { return Err(invalid("app.volumes", "are not supported for blue-green deployments")); }
+            }
             if d.rollback.as_deref().is_some_and(|v| v != "automatic") { return Err(invalid("deploy.rollback", "must be automatic")); }
         }
         if let Some(r) = &self.route {
@@ -657,8 +661,10 @@ mod tests {
                 assert!(deployment_from_str(&format!("{MINIMAL}{section}: {value}\n")).is_err(), "{section}: {value}");
             }
         }
-        for value in ["null", "automatic", "blue-green"] {
-            assert!(deployment_from_str(&format!("{MINIMAL}deploy: {{strategy: {value}}}\n")).is_err(), "strategy: {value}");
+        for value in ["null", "automatic", "rolling", "true", "123", "{}", "[]"] {
+            let text = format!("{MINIMAL}deploy: {{strategy: {value}}}\n");
+            assert!(deployment_from_str(&text).is_err(), "strategy: {value}");
+            assert!(validate(&text).is_err(), "strategy: {value}");
         }
         assert!(!deployment_from_str(MINIMAL).unwrap().automatic_rollback);
         assert!(!deployment_from_str(&format!("{MINIMAL}deploy: {{}}\n")).unwrap().automatic_rollback);
@@ -668,6 +674,26 @@ mod tests {
             assert!(deployment_from_str(&text).is_err(), "rollback: {value}");
             assert!(validate(&text).is_err(), "rollback: {value}");
         }
+    }
+
+    #[test]
+    fn blue_green_requires_healthcheck_and_route_without_volumes() {
+        let app = "version: 1\napp: {name: app, image: image, port: 3000, healthcheck: {}}\n";
+        let route = "route: {domain: api.example.com, tls: automatic}\n";
+        let strategy = "deploy: {strategy: blue-green, rollback: automatic}\n";
+        assert!(!deployment_from_str(MINIMAL).unwrap().blue_green);
+        assert!(!deployment_from_str(&format!("{MINIMAL}deploy: {{strategy: replace}}\n")).unwrap().blue_green);
+        let spec = deployment_from_str(&format!("{app}{route}{strategy}")).unwrap();
+        assert!(spec.blue_green && spec.automatic_rollback);
+        for text in [
+            format!("{app}{strategy}"),
+            format!("{MINIMAL}{route}{strategy}"),
+            format!("version: 1\napp: {{name: app, image: image, port: 3000, healthcheck: {{}}, volumes: [{{name: data, mount: /data}}]}}\n{route}{strategy}"),
+        ] {
+            assert!(deployment_from_str(&text).is_err());
+            assert!(validate(&text).is_err());
+        }
+        assert!(deployment_from_str(&format!("{app}{route}deploy: {{strategy: blue-green, rollback: manual}}\n")).is_err());
     }
 
     #[test]
@@ -728,7 +754,7 @@ mod tests {
     #[test]
     fn accepts_minimal_and_complete_example() {
         assert!(validate(MINIMAL).is_ok());
-        let full = format!("{MINIMAL}resources:\n  memory: 512mb\n  cpu: 0.5\ndeploy:\n  strategy: blue-green\n  rollback: automatic\nroute:\n  domain: api.example.com\n  tls: automatic\nwatch:\n  interval: 5s\n  alerts:\n    cpu: 90%\n    memory: 85%\nvault:\n  schedule: '0 2 * * *'\n  retention: 7\nstress:\n  max_latency: 200ms\n  max_error_rate: 1%\nlogs:\n  retention: 7d\n");
+        let full = format!("version: 1\napp: {{name: app, image: example/app:latest, port: 3000, healthcheck: {{}}}}\nresources:\n  memory: 512mb\n  cpu: 0.5\ndeploy:\n  strategy: blue-green\n  rollback: automatic\nroute:\n  domain: api.example.com\n  tls: automatic\nwatch:\n  interval: 5s\n  alerts:\n    cpu: 90%\n    memory: 85%\nvault:\n  schedule: '0 2 * * *'\n  retention: 7\nstress:\n  max_latency: 200ms\n  max_error_rate: 1%\nlogs:\n  retention: 7d\n");
         assert!(validate(&full).is_ok());
         assert!(validate(&format!("{MINIMAL}watch:\n  alerts:\n    cpu: 0%\n    memory: 100%\nresources:\n  cpu: 1\n")).is_ok());
     }

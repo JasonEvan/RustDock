@@ -89,6 +89,12 @@ fn init_creates_valid_file_without_overwriting() {
     fs::write(&path, &with_route).unwrap();
     assert_success(&dir.run(&["config", "validate"]));
     rustdock_config::deployment_from_str(&with_route).unwrap();
+    let with_blue_green = with_healthcheck
+        .replace("# route:\n#   domain: api.example.com\n#   tls: automatic", "route:\n  domain: api.example.com\n  tls: automatic")
+        .replace("# deploy:\n#   strategy: blue-green", "deploy:\n  strategy: blue-green");
+    fs::write(&path, &with_blue_green).unwrap();
+    assert_success(&dir.run(&["config", "validate"]));
+    assert!(rustdock_config::deployment_from_str(&with_blue_green).unwrap().blue_green);
     let with_app_options = template
         .replace(
             "  # environment:\n  #   APP_MODE: \"production\"\n  #   API_TOKEN: {from_env: API_TOKEN}",

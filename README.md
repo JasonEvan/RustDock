@@ -29,7 +29,7 @@ cargo build --release -p rustdock-cli
 Format versi 1 mewajibkan `version`, serta `app.name`, `app.image`, dan `app.port` (1–65535). Field yang tidak dikenal ditolak. Bagian lain dan field di dalamnya bersifat opsional:
 
 - `resources.memory`: angka positif dengan unit huruf kecil `b`, `kb`, `mb`, `gb`, `tb`, `kib`, `mib`, `gib`, atau `tib`; `resources.cpu`: angka positif dalam core.
-- `deploy.strategy`: `blue-green`; `deploy.rollback` dan `route.tls`: `automatic`. Nilai lain belum didukung oleh skema.
+- `deploy.strategy`: `replace` (default) atau `blue-green`; `deploy.rollback` dan `route.tls`: `automatic`.
 - Durasi menggunakan angka positif dan unit `ms`, `s`, `m`, `h`, atau `d`. Persentase menggunakan angka 0–100 diikuti `%`.
 - `vault.schedule`: cron numerik lima field, mendukung wildcard, daftar, rentang, dan langkah pada wildcard atau rentang. `vault.retention`: bilangan bulat positif.
 
@@ -50,11 +50,36 @@ Gunakan `rustdock deploy --file PATH` untuk memilih file konfigurasi, dan `--run
 
 Saat deployment berjalan, CLI menampilkan tahapan dan progres pull Docker secara langsung. Output ini adalah log proses deployment, bukan log aplikasi di dalam container.
 
-`app.port` adalah port TCP container dan juga port host; binding hanya pada `127.0.0.1`, sehingga akses publik memerlukan reverse proxy atau pengaturan jaringan tambahan. `resources.memory` dan `resources.cpu` diterapkan sebagai batas Docker jika disediakan.
+`app.port` adalah port TCP container. Pada `replace`, port host sama; pada `blue-green`, Docker memilih port host yang kosong. Keduanya hanya dipublikasikan ke `127.0.0.1`. `resources.memory` dan `resources.cpu` diterapkan per container.
 
-Deployment memakai strategi replace dan menyebabkan downtime. Container sebelumnya disimpan untuk rollback; jika deployment baru gagal, aplikasi dapat tetap offline sampai dipulihkan. Status running tidak menjamin aplikasi siap menerima trafik.
+Strategi default `replace` menyebabkan downtime. Container sebelumnya disimpan untuk rollback; jika deployment baru gagal, aplikasi dapat tetap offline sampai dipulihkan. Status running tidak menjamin aplikasi siap menerima trafik.
 
-Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti blue-green, watch, vault, stress, dan logs.
+Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti watch, vault, stress, dan logs.
+
+## Blue-green deployment
+
+Tambahkan `deploy.strategy: blue-green` pada konfigurasi aplikasi yang memiliki `app.healthcheck` dan route Caddy. Jika aplikasi sudah berjalan, domainnya harus sama dengan route aktif. Blue-green tidak mendukung `app.volumes` atau perpindahan dari container aktif yang masih memasang volume Docker.
+
+```yaml
+version: 1
+app:
+  name: web
+  image: nginxinc/nginx-unprivileged:alpine
+  port: 8080
+  healthcheck:
+    path: /
+deploy:
+  strategy: blue-green
+route:
+  domain: web.example.com
+  tls: automatic
+```
+
+Selama kandidat diperiksa langsung di port loopback yang terpisah, Caddy tetap melayani versi lama dan `rustdock ps` menandai `candidate testing`. Setelah kandidat sehat dan route baru terverifikasi, RustDock menghentikan versi lama dan menyimpannya untuk rollback. Jika kandidat gagal sebelum perpindahan, route lama tetap aktif; pesan deploy menunjukkan cara memeriksa log kandidat.
+
+Siapkan RAM untuk dua container selama perpindahan. Aplikasi dengan migrasi database atau background worker tetap harus aman saat dua versi berjalan bersamaan. Koneksi panjang seperti WebSocket dapat terputus saat container lama dihentikan.
+
+Setelah daemon restart, RustDock mencocokkan jurnal dengan ID container dan upstream aktif di Caddy. Jika tidak dapat dipastikan container mana yang melayani traffic, RustDock mempertahankan keduanya dan mencatat detailnya di log daemon.
 
 ## Rollback deployment
 
@@ -62,7 +87,7 @@ Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdoc
 rustdock rollback <app>
 ```
 
-Rollback mengaktifkan container deployment sebelumnya yang disimpan, termasuk image dan environment lamanya, tanpa membaca ulang `.env`. Container aktif dihentikan saat perpindahan, sehingga terjadi downtime. Health check dijalankan ulang dan route dipulihkan. Blue-green belum didukung.
+Rollback mengaktifkan container deployment sebelumnya, termasuk image dan environment lamanya, tanpa membaca ulang `.env`. RustDock menguji versi sebelumnya sebelum mengalihkan Caddy jika kedua versi bisa berjalan di port yang terpisah. Jika tidak, rollback memakai strategi replace dengan downtime.
 
 Untuk mencoba pemulihan otomatis saat penggantian container gagal:
 
@@ -89,7 +114,7 @@ Tambahkan health check opsional di bawah `app`:
     retries: 15
 ```
 
-Daemon memeriksa `http://127.0.0.1:<app.port><path>`; hanya respons HTTP 2xx yang dianggap sehat, dan redirect tidak diikuti. Tanpa health check, deployment berhasil jika container berjalan. Dengan health check, deployment menunggu probe berhasil sebelum menerapkan route. Jika probe gagal, container baru tetap ada untuk diperiksa kecuali rollback berhasil memulihkan versi lama.
+Daemon memeriksa path di port loopback yang dipublikasikan Docker; hanya respons HTTP 2xx yang dianggap sehat dan redirect tidak diikuti. Tanpa health check, deployment replace berhasil jika container berjalan. Blue-green mewajibkan health check kandidat berhasil sebelum Caddy mengalihkan traffic.
 
 Nilai di atas adalah default. Interval dan timeout harus positif; interval maksimal 60 detik, timeout maksimal 5 detik, dan retries 1–60. Total batas timeout probe dan jeda adalah `retries × timeout + (retries - 1) × interval`, tidak lebih dari 300 detik; waktu pemeriksaan Docker tidak termasuk dalam perhitungan tersebut.
 
