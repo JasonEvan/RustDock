@@ -1,0 +1,173 @@
+name: Linux release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            machine: 'Advanced Micro Devices X86-64'
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            machine: AArch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Validate release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+      - name: Install musl and Rust target
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools binutils file
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "$TARGET" --toolchain stable
+      - name: Build and inspect executable
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          MACHINE: ${{ matrix.machine }}
+          ARCH: ${{ matrix.arch }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --package rustdock-cli --target "$TARGET"
+          binary="target/$TARGET/release/rustdock"
+          test "$("$binary" --version)" = "rustdock ${GITHUB_REF_NAME#v}"
+          description=$(file "$binary")
+          echo "$description"
+          [[ "$description" == *"statically linked"* || "$description" == *"static-pie linked"* ]]
+          headers=$(readelf -h "$binary")
+          echo "$headers"
+          [[ "$headers" == *"$MACHINE"* ]]
+          segments=$(readelf -l "$binary")
+          echo "$segments"
+          [[ "$segments" != *INTERP* ]]
+          dynamic=$(readelf -d "$binary")
+          echo "$dynamic"
+          [[ "$dynamic" != *'(NEEDED)'* ]]
+          mkdir -p dist
+          tar -C "target/$TARGET/release" -czf "dist/rustdock-linux-$ARCH.tar.gz" rustdock
+      - name: Smoke test in clean Linux container
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum "rustdock-linux-$ARCH.tar.gz" > SHA256SUMS)
+          docker run --rm --network none \
+            -v "$PWD/dist:/release:ro" \
+            -v "$PWD/scripts/install.sh:/install.sh:ro" \
+            -e VERSION --user 10001:10001 -w /tmp ubuntu:24.04 sh -eu -c '
+              ! command -v cargo
+              HOME=$(mktemp -d)
+              export HOME
+              sh /install.sh --version "$VERSION" --assets-dir /release --prefix "$HOME/.local"
+              export PATH="$HOME/.local/bin:$PATH"
+              cd "$HOME"
+              test "$(rustdock --version)" = "rustdock ${VERSION#v}"
+              rustdock init
+              rustdock config validate
+              rustdock daemon start
+              rustdock daemon status
+              rustdock daemon stop
+              for attempt in 1 2 3 4 5; do
+                if ! rustdock daemon status >/dev/null 2>&1; then exit 0; fi
+                sleep 1
+              done
+              exit 1
+            '
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/rustdock-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Verify installer and publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f dist/rustdock-linux-x86_64.tar.gz
+          test -f dist/rustdock-linux-aarch64.tar.gz
+          (cd dist && sha256sum rustdock-linux-x86_64.tar.gz rustdock-linux-aarch64.tar.gz > SHA256SUMS)
+          install -m 755 scripts/install.sh dist/install.sh
+      - name: Smoke test combined offline installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS)
+          sh scripts/test-install.sh
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          sh dist/install.sh --version "$GITHUB_REF_NAME" --assets-dir "$PWD/dist" --prefix "$tmp/prefix"
+          test "$("$tmp/prefix/bin/rustdock" --version)" = "rustdock ${GITHUB_REF_NAME#v}"
+          tar -xzf dist/rustdock-linux-x86_64.tar.gz -C "$tmp" rustdock
+          cmp "$tmp/rustdock" "$tmp/prefix/bin/rustdock"
+          cd "$tmp"
+          "$tmp/prefix/bin/rustdock" init
+          "$tmp/prefix/bin/rustdock" config validate
+          "$tmp/prefix/bin/rustdock" daemon start --runtime-dir "$tmp/run"
+          "$tmp/prefix/bin/rustdock" daemon status --runtime-dir "$tmp/run"
+          "$tmp/prefix/bin/rustdock" daemon stop --runtime-dir "$tmp/run"
+      - name: Create draft and publish immutable assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "A release or draft already exists for $GITHUB_REF_NAME; inspect it before retrying." >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            dist/rustdock-linux-x86_64.tar.gz dist/rustdock-linux-aarch64.tar.gz \
+            dist/SHA256SUMS dist/install.sh --verify-tag --draft --title "$GITHUB_REF_NAME" --generate-notes
+          expected=$(printf '%s\n' SHA256SUMS install.sh rustdock-linux-aarch64.tar.gz rustdock-linux-x86_64.tar.gz | LC_ALL=C sort)
+          actual=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | LC_ALL=C sort)
+          test "$expected" = "$actual"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

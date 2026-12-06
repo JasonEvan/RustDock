@@ -10,6 +10,46 @@ RustDock adalah fondasi platform deployment berbasis Rust. CLI dan daemon lokal 
 - `crates/rustdock-stress`, `rustdock-chaos`, `rustdock-trace`, `rustdock-logs`, `rustdock-clean`: pengujian beban, chaos, tracing, log, dan pembersihan.
 - `examples/`, `benchmarks/`, `integration-tests/`, `docs/`, `scripts/`: direktori pendukung yang disiapkan untuk pengembangan berikutnya.
 
+## Instalasi di VPS Linux
+
+Unduh satu binary `rustdock` untuk Linux x86_64 atau ARM64 dari [GitHub Releases](https://github.com/JasonEvan/RustDock/releases). Instalasi tidak membutuhkan Rust atau Cargo. Gunakan tag yang sudah diterbitkan; perintah di bawah memakai `v0.1.0` sebagai contoh:
+
+```sh
+version=v0.1.0
+curl -fLo install.sh "https://github.com/JasonEvan/RustDock/releases/download/$version/install.sh" && \
+  sh install.sh --version "$version" && \
+  rustdock --version
+```
+
+Installer memilih aset berdasarkan arsitektur, memeriksa `SHA256SUMS` dan versi binary, lalu memasang ke `/usr/local/bin`. Untuk instalasi tanpa `sudo`, gunakan `sh install.sh --version "$version" --prefix "$HOME/.local"` dan pastikan `$HOME/.local/bin` ada di `PATH`. Installer mengunduh aset dari `JasonEvan/RustDock` secara default.
+
+Untuk upgrade, unduh installer dan jalankan dengan tag yang baru. Gunakan `--allow-downgrade` hanya jika memang ingin kembali ke versi binary yang lebih lama. Installer tidak menyentuh state dan container, serta tidak me-restart daemon. Jika daemon masih memakai binary lama, jalankan `rustdock daemon stop`, tunggu sampai berhenti, lalu jalankan `rustdock daemon start`.
+
+### Instalasi manual
+
+Di direktori kosong, unduh arsip dan checksum dari tag yang sama. Untuk ARM64 gunakan `rustdock-linux-aarch64.tar.gz`:
+
+```sh
+version=v0.1.0
+base="https://github.com/JasonEvan/RustDock/releases/download/$version"
+archive=rustdock-linux-x86_64.tar.gz
+curl -fLO "$base/$archive" && \
+  curl -fLO "$base/SHA256SUMS" && \
+  awk -v name="$archive" '$2 == name {print}' SHA256SUMS | sha256sum --check -
+```
+
+Hanya jika verifikasi melaporkan `OK`, lanjutkan dengan `tar -xzf "$archive"` dan `sudo install -m 0755 rustdock /usr/local/bin/rustdock`. Checksum mendeteksi aset yang rusak atau tidak cocok; checksum yang diunduh dari rilis yang sama bukan tanda tangan independen.
+
+### Setup VPS setelah instalasi
+
+Pasang Docker Engine dan Docker CLI secara terpisah, lalu pastikan `docker info` berhasil dari user yang akan menjalankan RustDock. Akses Docker memberikan hak tinggi terhadap host. Jalankan `rustdock daemon start` dan `rustdock daemon status`. Jika memakai HTTPS melalui domain atau blue-green, ikuti [setup Caddy](#routing-https-dengan-caddy).
+
+Installer tidak memasang Docker, Caddy, atau service systemd, dan tidak mengubah firewall. Instalasi binary saja tidak memulihkan aplikasi setelah VPS reboot.
+
+### Menerbitkan rilis
+
+Samakan versi `crates/rustdock-cli/Cargo.toml` dan `Cargo.lock`, lalu push tag stabil yang cocok, misalnya `v0.1.0` untuk versi `0.1.0`. Workflow **Linux release** memakai runner Linux native untuk masing-masing arsitektur, memeriksa versi executable, lalu menguji binary sebelum menerbitkan arsip dan installer dari draft release. Jika workflow berhenti setelah membuat draft, periksa draft sebelum mengulang; workflow tidak mengganti aset rilis yang sudah ada.
+
 ## CLI dan konfigurasi
 
 Instal Rust melalui [rustup](https://rustup.rs/), lalu build dan jalankan CLI:
