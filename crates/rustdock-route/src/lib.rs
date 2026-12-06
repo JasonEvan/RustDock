@@ -23,8 +23,9 @@ struct Journal { previous: Routes, config: Value, pending: Value }
 
 pub struct Router {
     dir: File,
-    state_path: PathBuf,
     socket: PathBuf,
+    storage: PathBuf,
+    managed: bool,
     pending_recovery: bool,
     routes: Routes,
     _lock: File,
@@ -60,6 +61,87 @@ fn private_dir(path: &Path) -> Result<File> {
 }
 
 impl Router {
+    fn state_path() -> Result<PathBuf> {
+        Ok(match std::env::var_os("RUSTDOCK_STATE_DIR") {
+            Some(p) => PathBuf::from(p),
+            None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| error("HOME is not set"))?).join(".local/share/rustdock"),
+        })
+    }
+
+    pub fn external_socket() -> Result<PathBuf> {
+        match std::env::var_os("RUSTDOCK_CADDY_ADMIN_SOCKET") {
+            Some(path) => Ok(PathBuf::from(path)),
+            None => Ok(Self::state_path()?.join("caddy-admin.sock")),
+        }
+    }
+
+    pub fn managed_dir() -> Result<PathBuf> {
+        let state = Self::state_path()?;
+        private_dir(&state)?;
+        let path = state.join("caddy");
+        let dir = private_dir(&path)?;
+        let path = std::fs::canonicalize(path)?;
+        let bootstrap = json!({"admin":{"listen":format!("unix/{}", path.join("admin.sock").display())}});
+        let data = serde_json::to_vec(&bootstrap)?;
+        if let Some(existing) = Self::read_json::<Value>(&dir, "bootstrap.json")? {
+            if existing != bootstrap { return Err(error("managed Caddy bootstrap configuration differs from RustDock settings")); }
+            return Ok(path);
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = format!(".bootstrap.{}.{:x}.tmp", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let mut file = Self::open_file(&dir, &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
+        let result = (|| -> Result<()> {
+            file.write_all(&data)?;
+            file.sync_all()?;
+            let from = CString::new(tmp.as_str())?;
+            let to = CString::new("bootstrap.json")?;
+            if unsafe { libc::linkat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr(), 0) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::AlreadyExists { return Err(e.into()); }
+                if Self::read_json::<Value>(&dir, "bootstrap.json")? != Some(bootstrap) {
+                    return Err(error("managed Caddy bootstrap configuration differs from RustDock settings"));
+                }
+            }
+            dir.sync_all()?;
+            Ok(())
+        })();
+        let name = CString::new(tmp)?;
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0); }
+        result?;
+        Ok(path)
+    }
+
+    pub fn probe_managed(dir: &Path) -> Result<()> {
+        let socket = dir.join("admin.sock");
+        let body = Self::request_at(&socket, "GET", "/config/", &[], Duration::from_millis(500))?;
+        let config: Value = serde_json::from_slice(&body)?;
+        if config.pointer("/admin/listen").and_then(Value::as_str) != Some(format!("unix/{}", socket.display()).as_str()) {
+            return Err(error("managed Caddy admin socket has an unexpected configuration"));
+        }
+        Ok(())
+    }
+
+    pub fn open_managed(dir: &Path) -> Result<Self> {
+        let mut router = Self::open_with(Self::state_path()?, dir.join("admin.sock"), dir.join("data"), true)?;
+        router.ensure_ready()?;
+        Ok(router)
+    }
+
+    pub fn managed_directory(&self) -> Option<&Path> {
+        self.managed.then(|| self.socket.parent().expect("validated socket parent"))
+    }
+
+    pub fn ensure_ready(&mut self) -> Result<()> {
+        if self.pending_recovery || Self::read_json::<Journal>(&self.dir, "journal.json")?.is_some() {
+            return Err(error("routing recovery is required; restart the daemon to recover the journal"));
+        }
+        let current = self.ensure_dedicated(None)?;
+        if self.managed && current != self.config(&self.routes) {
+            self.load(&self.config(&self.routes))?;
+        }
+        Ok(())
+    }
+
     pub fn has_state() -> Result<bool> {
         let path = match std::env::var_os("RUSTDOCK_STATE_DIR") {
             Some(p) => PathBuf::from(p),
@@ -77,22 +159,22 @@ impl Router {
     }
 
     pub fn open() -> Result<Self> {
-        let state_path = match std::env::var_os("RUSTDOCK_STATE_DIR") {
-            Some(p) => PathBuf::from(p),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| error("HOME is not set"))?).join(".local/share/rustdock"),
-        };
-        let socket = std::env::var_os("RUSTDOCK_CADDY_ADMIN_SOCKET").map(PathBuf::from).unwrap_or_else(|| state_path.join("caddy-admin.sock"));
-        Self::open_at(state_path, socket)
+        Self::open_at(Self::state_path()?, Self::external_socket()?)
     }
 
     fn open_at(state_path: PathBuf, socket: PathBuf) -> Result<Self> {
+        let storage = state_path.join("caddy-data");
+        Self::open_with(state_path, socket, storage, false)
+    }
+
+    fn open_with(state_path: PathBuf, socket: PathBuf, storage: PathBuf, managed: bool) -> Result<Self> {
         if !socket.is_absolute() || socket.as_os_str().as_bytes().contains(&b'\n') { return Err(error("Caddy admin socket path must be absolute")); }
         private_dir(socket.parent().ok_or_else(|| error("Caddy admin socket has no parent directory"))?)?;
         let dir = private_dir(&state_path)?;
         let lock = Self::open_file(&dir, "lock", libc::O_RDWR | libc::O_CREAT, 0o600)?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err(error(format!("RustDock routing state is locked: {}", std::io::Error::last_os_error()))); }
         let routes = Self::read_json::<Routes>(&dir, "routes.json")?.unwrap_or_default();
-        let mut router = Self { dir, state_path, socket, routes, _lock: lock, pending_recovery: false };
+        let mut router = Self { dir, socket, storage, managed, routes, _lock: lock, pending_recovery: false };
         if let Some(journal) = Self::read_json::<Journal>(&router.dir, "journal.json")? {
             router.ensure_dedicated(Some((&journal.config, &journal.pending)))?;
             router.load(&journal.config)?;
@@ -144,11 +226,18 @@ impl Router {
     }
     fn config(&self, routes: &Routes) -> Value {
         let rules: Vec<Value> = routes.values().map(|r| json!({"match":[{"host":[r.domain]}],"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":format!("127.0.0.1:{}", r.port)}]}],"terminal":true})).collect();
-        json!({"admin":{"listen":format!("unix/{}", self.socket.display())},"storage":{"module":"file_system","root":self.state_path.join("caddy-data")},"apps":{"http":{"servers":{"rustdock":{"listen":[":443"],"routes":rules}}}}})
+        let mut servers = json!({"rustdock":{"listen":[":443"],"routes":rules}});
+        if self.managed {
+            servers["rustdock-http"] = json!({"listen":[":80"],"automatic_https":{"disable":true}});
+        }
+        json!({"admin":{"listen":format!("unix/{}", self.socket.display())},"storage":{"module":"file_system","root":self.storage},"apps":{"http":{"servers":servers}}})
     }
     fn request(&self, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
-        let mut stream = UnixStream::connect(&self.socket).map_err(|e| error(format!("cannot connect to dedicated Caddy admin socket {}: {e}", self.socket.display())))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?; stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Self::request_at(&self.socket, method, path, body, Duration::from_secs(5))
+    }
+    fn request_at(socket: &Path, method: &str, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>> {
+        let mut stream = UnixStream::connect(socket).map_err(|e| error(format!("cannot connect to dedicated Caddy admin socket {}: {e}", socket.display())))?;
+        stream.set_read_timeout(Some(timeout))?; stream.set_write_timeout(Some(timeout))?;
         write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len())?;
         stream.write_all(body)?;
         let mut bytes = Vec::new(); stream.take((LIMIT + 16385) as u64).read_to_end(&mut bytes)?;

@@ -516,14 +516,81 @@ fn list_with_health(starting: &Starting) -> Result<String, String> {
 }
 
 // The deployment mutex also protects the router for the daemon's entire lifetime.
-fn router_if_needed(
-    router: &mut Option<rustdock_route::Router>,
+fn router_if_needed<'a>(
+    router: &'a mut Option<rustdock_route::Router>,
     required: bool,
-) -> Result<Option<&mut rustdock_route::Router>, String> {
-    if router.is_none() && (required || rustdock_route::Router::has_state().map_err(|e| e.to_string())?) {
-        *router = Some(rustdock_route::Router::open().map_err(|e| e.to_string())?);
+    progress: Option<&mut dyn FnMut(&str)>,
+) -> Result<Option<&'a mut rustdock_route::Router>, String> {
+    use rustdock_route::Router;
+
+    if let Some(current) = router.as_mut() {
+        if required && let Some(dir) = current.managed_directory() {
+            if let Some(notify) = progress && managed_socket_down(dir)? {
+                start_managed_caddy(dir, notify)?;
+            }
+            current.ensure_ready().map_err(|e| e.to_string())?;
+        }
+        return Ok(router.as_mut());
+    }
+
+    let has_state = Router::has_state().map_err(|e| e.to_string())?;
+    if !required && !has_state {
+        return Ok(None);
+    }
+    let external = Router::external_socket().map_err(|e| e.to_string())?;
+    if !cfg!(target_os = "linux") || std::env::var_os("RUSTDOCK_CADDY_ADMIN_SOCKET").is_some() {
+        *router = Some(Router::open().map_err(|e| e.to_string())?);
+        return Ok(router.as_mut());
+    }
+    let external_exists = match std::fs::symlink_metadata(&external) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("checking Caddy admin socket {}: {e}", external.display())),
+    };
+    let candidate = external.parent().ok_or("Caddy admin socket has no parent")?.join("caddy");
+    let existing_managed = match std::fs::symlink_metadata(&candidate) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("checking managed Caddy state {}: {e}", candidate.display())),
+    };
+    // Preserve an installation using the original external socket, including
+    // its journal. Never create a second Caddy when an external mode was set.
+    if !existing_managed && (external_exists || has_state) {
+        *router = Some(Router::open().map_err(|e| e.to_string())?);
+    } else {
+        let dir = if let Some(notify) = progress {
+            let dir = Router::managed_dir().map_err(|e| e.to_string())?;
+            start_managed_caddy(&dir, notify)?;
+            dir
+        } else {
+            candidate
+        };
+        *router = Some(Router::open_managed(&dir).map_err(|e| e.to_string())?);
     }
     Ok(router.as_mut())
+}
+
+fn managed_socket_down(dir: &Path) -> Result<bool, String> {
+    match UnixStream::connect(dir.join("admin.sock")) {
+        Ok(_) => Ok(false),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => Ok(true),
+        Err(e) => Err(format!("checking managed Caddy admin socket: {e}")),
+    }
+}
+
+fn start_managed_caddy(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+    progress("Checking managed Caddy...\n");
+    rustdock_deploy::caddy::ensure(dir, progress).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match rustdock_route::Router::probe_managed(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if Instant::now() >= deadline => {
+                return Err(format!("managed Caddy Admin API did not become ready: {e}. See `docker logs --tail 50 rustdock_caddy`."));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 fn recovery_candidate(name: &str, pending: &state::Pending) -> Result<bool, String> {
@@ -554,7 +621,8 @@ fn restore_deployment(
     let mut target = state.apps.get(name).and_then(|app| {
         if recovery { app.active.clone() } else { app.previous.clone() }
     });
-    let mut router = router_if_needed(routing, target.is_some())?;
+    let routed = target.is_some() || state.apps.get(name).is_some_and(|app| app.active.is_some());
+    let mut router = router_if_needed(routing, routed, Some(progress))?;
     if let Some(router) = router.as_deref_mut() {
         router.preflight(name, target.as_ref().map(|r| r.domain.as_str()), target.as_ref().map_or(previous.port, |r| r.port))
             .map_err(|e| format!("checking rollback route: {e}"))?;
@@ -676,7 +744,8 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                         state.ensure_clean(&name)?;
                     }
                     if action == "remove" {
-                        let router = router_if_needed(&mut guard, false)?;
+                        let routed = state.apps.get(&name).is_some_and(|app| app.active.is_some());
+                        let router = router_if_needed(&mut guard, routed, Some(&mut |_| {}))?;
                         let app = state.apps.entry(name.clone()).or_default();
                         app.pending = Some(state::Pending { operation: "remove".into(), phase: "prepared".into(), target: None, original_id: None });
                         state.save().map_err(|e| e.to_string())?;
@@ -689,7 +758,8 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                         state.save().map_err(|e| e.to_string())?;
                         Ok(result)
                     } else if action == "restart" {
-                        let router = router_if_needed(&mut guard, false)?;
+                        let routed = state.apps.get(&name).is_some_and(|app| app.active.is_some());
+                        let router = router_if_needed(&mut guard, routed, Some(&mut |_| {}))?;
                         let provisioned = router.as_deref().and_then(|r| r.route(&name));
                         if let (Some(router), Some((domain, port))) = (router, provisioned) {
                             router.preflight(&name, Some(&domain), port).map_err(|e| e.to_string())?;
@@ -716,7 +786,7 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                 let mut guard = deployment.lock().unwrap_or_else(|e| e.into_inner());
                 match rustdock_config::validate_app_name(&name) {
                     Err(e) => Err(e.to_string()),
-                    Ok(()) => match router_if_needed(&mut guard, false) {
+                    Ok(()) => match router_if_needed(&mut guard, false, None) {
                         Err(e) => Err(e),
                         Ok(Some(router)) => router.status(&name).map_err(|e| e.to_string()),
                         Ok(None) => Ok("No route configured".to_owned()),
@@ -780,10 +850,11 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                         let mut state = state::State::open().map_err(|e| e.to_string())?;
                         state.ensure_clean(&spec.name)?;
                         if spec.blue_green {
-                            let router = router_if_needed(&mut guard, true)?.ok_or("blue-green requires Caddy")?;
+                            let router = router_if_needed(&mut guard, true, Some(&mut progress))?.ok_or("blue-green requires Caddy")?;
                             return blue_green::deploy(&spec, &environment, &mut state, router, (signal, starting, &mut progress));
                         }
-                        let mut router = router_if_needed(&mut guard, spec.route.is_some())?;
+                        let routed = spec.route.is_some() || state.apps.get(&spec.name).is_some_and(|app| app.active.is_some());
+                        let mut router = router_if_needed(&mut guard, routed, Some(&mut progress))?;
                         if let Some(router) = router.as_deref_mut() {
                             router.preflight(&spec.name, spec.route.as_deref(), spec.port).map_err(|e| e.to_string())?;
                         }
@@ -863,7 +934,7 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                     rustdock_config::validate_app_name(&name).map_err(|e| e.to_string())?;
                     let mut state = state::State::open().map_err(|e| e.to_string())?;
                     if state.apps.get(&name).is_some_and(|app| app.cutover.is_some()) {
-                        let router = router_if_needed(&mut guard, true)?.ok_or("cutover recovery requires Caddy")?;
+                        let router = router_if_needed(&mut guard, true, Some(&mut progress))?.ok_or("cutover recovery requires Caddy")?;
                         blue_green::reconcile(&mut state, router, &name)?;
                         return Ok(format!("Reconciled interrupted cutover for {name}; check route and application status"));
                     }
@@ -878,7 +949,7 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
                         None => false,
                     };
                     if !recovery && state.apps.get(&name).is_some_and(|app| app.previous.is_some()) {
-                        let router = router_if_needed(&mut guard, true)?.ok_or("rollback route requires Caddy")?;
+                        let router = router_if_needed(&mut guard, true, Some(&mut progress))?.ok_or("rollback route requires Caddy")?;
                         if blue_green::rollback(&name, &mut state, router, (signal, starting, &mut progress))? {
                             return Ok(format!("Rolled back {name} using blue-green"));
                         }
@@ -988,7 +1059,7 @@ pub fn start(runtime_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error
         let mut state = state::State::open()?;
         let pending: Vec<_> = state.apps.iter().filter(|(_, app)| app.cutover.is_some()).map(|(name, _)| name.clone()).collect();
         let mut router = None;
-        match router_if_needed(&mut router, !pending.is_empty()) {
+        match router_if_needed(&mut router, !pending.is_empty(), Some(&mut |text| eprint!("{text}"))) {
             Ok(Some(router)) => {
                 for name in pending {
                     match blue_green::reconcile(&mut state, router, &name) {

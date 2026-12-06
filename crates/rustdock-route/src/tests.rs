@@ -61,7 +61,7 @@ impl Fixture {
         let dir = private_dir(&path).unwrap();
         let lock = Router::open_file(&dir, "lock", libc::O_RDWR | libc::O_CREAT, 0o600).unwrap();
         assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-        let router = Router { dir, state_path: path.clone(), socket, routes: Routes::new(), _lock: lock, pending_recovery: false };
+        let router = Router { dir, socket, storage: path.join("caddy-data"), managed: false, routes: Routes::new(), _lock: lock, pending_recovery: false };
         Self { path, router: Some(router), config, reject, posts, stop, worker: Some(worker) }
     }
 }
@@ -175,4 +175,54 @@ fn rejects_non_dedicated_caddy_and_symlink_state() {
     let link = f.path.join("link");
     std::os::unix::fs::symlink(&f.path, &link).unwrap();
     assert!(private_dir(&link).is_err());
+}
+
+#[test]
+fn managed_readiness_reserves_listeners_without_overwriting_foreign_config() {
+    let mut f = Fixture::new();
+    let router = f.router.as_mut().unwrap();
+    router.managed = true;
+    router.storage = f.path.join("data");
+    Router::probe_managed(&f.path).unwrap();
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+    f.reject.store(true, Ordering::SeqCst);
+    assert!(router.ensure_ready().is_err());
+    assert_eq!(*f.config.lock().unwrap(), json!({"admin":{"listen":format!("unix/{}", router.socket.display())}}));
+    router.ensure_ready().unwrap();
+    let config = f.config.lock().unwrap().clone();
+    assert_eq!(config.pointer("/apps/http/servers/rustdock/listen/0"), Some(&json!(":443")));
+    assert_eq!(config.pointer("/apps/http/servers/rustdock-http/listen/0"), Some(&json!(":80")));
+    assert_eq!(config.pointer("/storage/root"), Some(&json!(f.path.join("data"))));
+    let posts = f.posts.load(Ordering::SeqCst);
+    router.ensure_ready().unwrap();
+    assert_eq!(f.posts.load(Ordering::SeqCst), posts);
+    f.config.lock().unwrap()["apps"]["other"] = json!({});
+    let foreign = f.config.lock().unwrap().clone();
+    assert!(router.ensure_ready().is_err());
+    assert_eq!(*f.config.lock().unwrap(), foreign);
+    assert_eq!(f.posts.load(Ordering::SeqCst), posts);
+}
+
+#[test]
+fn managed_recovery_uses_journal_and_managed_storage() {
+    let mut f = Fixture::new();
+    let r = f.router.as_mut().unwrap();
+    r.managed = true;
+    r.storage = f.path.join("data");
+    r.ensure_ready().unwrap();
+    r.apply("a", Some("one.example.com"), 3000).unwrap();
+    let old = f.config.lock().unwrap().clone();
+    let mut next = r.routes.clone();
+    next.insert("a".into(), Route { domain: "two.example.com".into(), port: 3001 });
+    let pending = r.config(&next);
+    r.write_json("journal.json", &Journal { previous: r.routes.clone(), config: old.clone(), pending: pending.clone() }).unwrap();
+    r.load(&pending).unwrap();
+    assert!(r.ensure_ready().is_err());
+    assert_eq!(*f.config.lock().unwrap(), pending);
+    f.router.take();
+    let mut recovered = Router::open_with(f.path.clone(), f.path.join("admin.sock"), f.path.join("data"), true).unwrap();
+    recovered.ensure_ready().unwrap();
+    assert_eq!(*f.config.lock().unwrap(), old);
+    assert_eq!(recovered.route("a"), Some(("one.example.com".into(), 3000)));
+    f.router = Some(recovered);
 }
