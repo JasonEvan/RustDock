@@ -47,6 +47,7 @@ pub(super) fn deploy(
     state: &mut State,
     router: &mut Router,
     io: (RawFd, &Starting, &mut dyn FnMut(&str)),
+    monitor: &crate::watch::Monitor,
 ) -> Result<String> {
     let (signal, starting, progress) = io;
     let name = &spec.name;
@@ -78,6 +79,9 @@ pub(super) fn deploy(
         before,
         after: None,
     };
+    if spec.watch_interval_ms.is_some() {
+        state.apps.entry(name.to_owned()).or_default().watch_known = true;
+    }
     begin(state, name, tx)?;
     let _activity = StartingGuard::candidate(starting, name);
     let candidate = match docker::stage(spec, environment, progress) {
@@ -89,7 +93,7 @@ pub(super) fn deploy(
             return abort(state, router, name, format!("starting candidate: {e}"));
         }
     };
-    switch(state, router, name, domain, candidate, signal, progress)?;
+    switch(state, router, name, domain, candidate, signal, progress, monitor)?;
     Ok(format!("Deployed {name} using blue-green"))
 }
 
@@ -100,6 +104,7 @@ pub(super) fn rollback(
     state: &mut State,
     router: &mut Router,
     io: (RawFd, &Starting, &mut dyn FnMut(&str)),
+    monitor: &crate::watch::Monitor,
 ) -> Result<bool> {
     let (signal, starting, progress) = io;
     let before = route(router, name)?;
@@ -133,7 +138,7 @@ pub(super) fn rollback(
         Ok(candidate) => candidate,
         Err(e) => return abort(state, router, name, format!("starting rollback candidate: {e}")),
     };
-    switch(state, router, name, &domain, candidate, signal, progress)?;
+    switch(state, router, name, &domain, candidate, signal, progress, monitor)?;
     Ok(true)
 }
 
@@ -187,7 +192,7 @@ fn abandon(state: &mut State, router: &Router, name: &str) -> Result<()> {
 }
 
 fn switch(state: &mut State, router: &mut Router, name: &str, domain: &str, candidate: Container,
-    signal: RawFd, progress: &mut dyn FnMut(&str)) -> Result<()> {
+    signal: RawFd, progress: &mut dyn FnMut(&str), monitor: &crate::watch::Monitor) -> Result<()> {
     let slot = target_slot(tx(state, name));
     state.apps.get_mut(name).unwrap().cutover.as_mut().unwrap().target_id = Some(candidate.id.clone());
     save(state)?;
@@ -205,6 +210,7 @@ fn switch(state: &mut State, router: &mut Router, name: &str, domain: &str, cand
     if shutdown_requested(signal) || !carries_traffic()? {
         return abort(state, router, name, "candidate stopped or daemon shutdown requested before cutover".into());
     }
+    let _pause = state.apps[name].watch_known.then(|| monitor.pause(name));
     let after = Route { domain: domain.to_owned(), port };
     let pending = state.apps.get_mut(name).unwrap().cutover.as_mut().unwrap();
     pending.after = Some(after.clone());

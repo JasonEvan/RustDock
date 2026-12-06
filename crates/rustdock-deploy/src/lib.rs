@@ -24,10 +24,12 @@ const VOLUME_LABEL: &str = "rustdock.volume";
 const HEALTHCHECK_LABEL: &str = "rustdock.healthcheck";
 const PORT_LABEL: &str = "rustdock.port";
 const BLUE_GREEN_LABEL: &str = "rustdock.blue_green";
+const WATCH_INTERVAL_LABEL: &str = "rustdock.watch-interval-ms";
 
 /// Information about an owned application container.
 #[derive(Debug)]
 pub struct ContainerInfo {
+    pub id: String,
     pub name: String,
     pub image: String,
     pub status: String,
@@ -35,6 +37,7 @@ pub struct ContainerInfo {
     pub running: bool,
     pub port: Option<u16>,
     pub healthcheck: Option<rustdock_config::HealthCheck>,
+    pub watch_interval_ms: Option<u64>,
 }
 
 struct EnvFile(PathBuf);
@@ -157,10 +160,16 @@ impl Docker {
     }
 
     fn containers(&self, managed_only: bool) -> Result<Vec<Value>> {
-        let mut args = vec!["ps", "-a"];
+        self.filtered_containers(managed_only, false)
+    }
+
+    fn filtered_containers(&self, managed_only: bool, watched_only: bool) -> Result<Vec<Value>> {
+        let mut args = vec!["ps"];
+        if !watched_only { args.push("-a"); }
         if managed_only {
             args.extend(["--filter", "label=rustdock.owner=rustdock"]);
         }
+        if watched_only { args.extend(["--filter", "label=rustdock.watch-interval-ms"]); }
         args.extend(["--no-trunc", "--format", "{{json .}}"]);
         let output = self.command(args)?;
         output.lines().map(|line| serde_json::from_str(line).map_err(Into::into)).collect()
@@ -273,10 +282,11 @@ impl Docker {
             .parse::<u16>().map_err(|_| io::Error::other("invalid previous container port"))?;
         if port == 0 { return Err(io::Error::other("invalid previous container port").into()); }
         let healthcheck = labels[HEALTHCHECK_LABEL].as_str().map(serde_json::from_str).transpose()?;
+        let watch_interval_ms = watch_interval(labels)?;
         Ok(Deployment {
             name: app.to_owned(), image: inspected["Image"].as_str().unwrap_or("").to_owned(),
             port, memory: None, cpu: None, route: None, environment: BTreeMap::new(),
-            volumes: Vec::new(), healthcheck, automatic_rollback: false,
+            volumes: Vec::new(), healthcheck, watch_interval_ms, automatic_rollback: false,
             blue_green: labels[BLUE_GREEN_LABEL].as_str() == Some("true"),
         })
     }
@@ -515,6 +525,9 @@ impl Docker {
         if let Some(healthcheck) = &spec.healthcheck {
             args.extend(["--label".into(), format!("{HEALTHCHECK_LABEL}={}", serde_json::to_string(healthcheck)?)]);
         }
+        if let Some(interval) = spec.watch_interval_ms {
+            args.extend(["--label".into(), format!("{WATCH_INTERVAL_LABEL}={interval}")]);
+        }
         if let Some(memory) = &spec.memory { args.extend(["--memory".into(), memory.clone()]); }
         if let Some(cpu) = spec.cpu { args.extend(["--cpus".into(), cpu.to_string()]); }
         if let Some(file) = &env_file { args.extend(["--env-file".into(), file.0.to_string_lossy().into_owned()]); }
@@ -559,7 +572,15 @@ impl Docker {
     }
 
     fn list_selected(&self, selected: &BTreeMap<&str, &str>) -> Result<Vec<ContainerInfo>> {
-        self.containers(true)?.iter().filter_map(|container| {
+        self.list_filtered(selected, false)
+    }
+
+    fn list_watched(&self, selected: &BTreeMap<&str, &str>) -> Result<Vec<ContainerInfo>> {
+        self.list_filtered(selected, true)
+    }
+
+    fn list_filtered(&self, selected: &BTreeMap<&str, &str>, watched_only: bool) -> Result<Vec<ContainerInfo>> {
+        self.filtered_containers(true, watched_only)?.iter().filter_map(|container| {
             let result = (|| -> Result<Option<ContainerInfo>> {
             let id = field(container, "ID")?;
             if id.is_empty() || id.starts_with('-') {
@@ -583,6 +604,8 @@ impl Docker {
             if !selected {
                 return Ok(None);
             }
+            let watch_interval_ms = watch_interval(labels)?;
+            if watched_only && watch_interval_ms.is_none() { return Ok(None); }
             let running = inspected["State"]["Running"].as_bool()
                 .ok_or_else(|| io::Error::other("docker inspect missing running state"))?;
             let (healthcheck, port) = match (labels.get(HEALTHCHECK_LABEL), labels.get(PORT_LABEL)) {
@@ -613,15 +636,18 @@ impl Docker {
                 }
                 _ => return Err(io::Error::other("docker inspect contains incomplete healthcheck metadata").into()),
             };
-            let port = if running && !inspected["NetworkSettings"]["Ports"].is_null() {
+            let port = if watch_interval_ms.is_some() {
+                if running { blue_green::container(&inspected).ok().and_then(|container| container.port) } else { None }
+            } else if running && !inspected["NetworkSettings"]["Ports"].is_null() {
                 blue_green::container(&inspected)?.port
             } else { port };
             Ok(Some(ContainerInfo {
+                id: id.to_owned(),
                 name: name.to_owned(),
                 image: field(container, "Image")?.to_owned(),
                 status: field(container, "Status")?.to_owned(),
                 ports: field(container, "Ports")?.to_owned(),
-                running, port, healthcheck,
+                running, port, healthcheck, watch_interval_ms,
             }))
             })();
             match result { Ok(Some(info)) => Some(Ok(info)), Ok(None) => None, Err(err) => Some(Err(err)) }
@@ -677,6 +703,15 @@ fn record_progress(text: &str, detail: &mut String, progress: &mut dyn FnMut(&st
         detail.drain(..start);
     }
 }
+fn watch_interval(labels: &Value) -> Result<Option<u64>> {
+    labels.get(WATCH_INTERVAL_LABEL).map(|value| {
+        let interval = value.as_str().and_then(|value| value.parse::<u64>().ok())
+            .filter(|interval| *interval >= 1_000)
+            .ok_or_else(|| io::Error::other("docker inspect contains invalid watch interval metadata"))?;
+        Ok(interval)
+    }).transpose()
+}
+
 
 fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value[name].as_str().ok_or_else(|| io::Error::other(format!("docker output missing {name}")).into())
@@ -729,6 +764,11 @@ pub fn list_info() -> Result<Vec<ContainerInfo>> {
 pub fn list_selected(selected: &BTreeMap<&str, &str>) -> Result<Vec<ContainerInfo>> {
     Docker::new().list_selected(selected)
 }
+/// List watched owned containers, resolving journal-selected IDs and verified live ports.
+pub fn list_watched(selected: &BTreeMap<&str, &str>) -> Result<Vec<ContainerInfo>> {
+    Docker::new().list_watched(selected)
+}
+
 
 /// Check the running state of an owned application container.
 pub fn is_running(name: &str) -> Result<bool> {
@@ -784,7 +824,47 @@ mod tests {
         fn calls(&self) -> String { fs::read_to_string(self.dir.join("args")).unwrap() }
     }
     impl Drop for Fake { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); } }
-    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None, automatic_rollback: false, blue_green: false } }
+    fn spec() -> Deployment { Deployment { name: "app".into(), image: "image:latest".into(), port: 8080, memory: Some("128m".into()), cpu: Some(0.5), route: None, environment: BTreeMap::new(), volumes: Vec::new(), healthcheck: None, watch_interval_ms: None, automatic_rollback: false, blue_green: false } }
+
+    #[test]
+    fn watch_labels_are_shared_by_replace_and_blue_green_and_restored() {
+        let fake = Fake::new(r#"case "$1" in
+pull|ps) ;;
+run) echo new ;;
+inspect) echo '{"Id":"new","State":{"Running":true}}' ;;
+esac"#);
+        let mut deployment = spec();
+        fake.docker.deploy(&deployment, &BTreeMap::new(), &mut |_| {}).unwrap();
+        assert!(!fake.calls().contains("rustdock.watch-interval-ms="));
+        deployment.watch_interval_ms = Some(5000);
+        fake.docker.deploy(&deployment, &BTreeMap::new(), &mut |_| {}).unwrap();
+        fake.docker.run_container(&deployment, "rustdock-app-candidate", true, None, &mut |_| {}).unwrap();
+        assert_eq!(fake.calls().matches("rustdock.watch-interval-ms=5000").count(), 2);
+        let inspected = serde_json::json!({"Config":{"Labels":{"rustdock.port":"8080","rustdock.watch-interval-ms":"5000"}}});
+        assert_eq!(fake.docker.metadata("app", &inspected).unwrap().watch_interval_ms, Some(5000));
+    }
+
+    #[test]
+    fn watched_listing_selects_ids_and_requires_live_loopback_binding() {
+        let fake = Fake::new(r#"case "$1" in
+ps)
+echo '{"ID":"active","Names":"rustdock-app","Image":"image","Status":"Up","Ports":""}'
+echo '{"ID":"candidate","Names":"rustdock-app-candidate","Image":"image","Status":"Up","Ports":""}' ;;
+inspect)
+if [ "$4" = active ]; then port='{"HostIp":"0.0.0.0","HostPort":"8080"}'; else port='{"HostIp":"127.0.0.1","HostPort":"49152"}'; fi
+echo "{\"Id\":\"$4\",\"Config\":{\"Labels\":{\"rustdock.owner\":\"rustdock\",\"rustdock.app\":\"app\",\"rustdock.port\":\"8080\",\"rustdock.watch-interval-ms\":\"5000\"}},\"State\":{\"Running\":true},\"NetworkSettings\":{\"Ports\":{\"8080/tcp\":[$port]}}}" ;;
+esac"#);
+        let active = fake.docker.list_watched(&BTreeMap::new()).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "active");
+        assert_eq!(active[0].watch_interval_ms, Some(5000));
+        assert_eq!(active[0].port, None);
+        let selected = fake.docker.list_watched(&BTreeMap::from([("app", "candidate")])).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "candidate");
+        assert_eq!(selected[0].port, Some(49152));
+        assert!(fake.calls().contains("--filter label=rustdock.owner=rustdock --filter label=rustdock.watch-interval-ms"));
+    }
 
     #[test]
     fn list_info_uses_live_dynamic_host_port() {

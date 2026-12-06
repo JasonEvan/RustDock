@@ -257,6 +257,8 @@ pub struct Deployment {
     #[serde(default)]
     pub healthcheck: Option<HealthCheck>,
     #[serde(default)]
+    pub watch_interval_ms: Option<u64>,
+    #[serde(default)]
     pub automatic_rollback: bool,
     #[serde(default)]
     pub blue_green: bool,
@@ -307,7 +309,7 @@ pub fn validate_app_name(name: &str) -> Result<(), Box<dyn Error>> {
 pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
     let value: serde_yaml::Value = serde_yaml::from_str(text).map_err(|_| invalid("configuration", "invalid YAML or duplicate key"))?;
     if let Some(root) = value.as_mapping() {
-        for section in ["watch", "vault", "stress", "logs"] {
+        for section in ["vault", "stress", "logs"] {
             if root.contains_key(&serde_yaml::Value::String(section.into())) {
                 return Err(Box::new(invalid(section, "is not supported for deployment")));
             }
@@ -330,8 +332,10 @@ pub fn deployment_from_str(text: &str) -> Result<Deployment, Box<dyn Error>> {
         }
     }
     let healthcheck = config.app.healthcheck.as_ref().map(HealthCheckConfig::validated).transpose()?;
+    let watch_interval_ms = config.watch.as_ref().and_then(|w| w.interval.as_deref())
+        .map(|value| health_duration(value, "watch.interval", u64::MAX)).transpose()?;
     let blue_green = config.deploy.as_ref().and_then(|d| d.strategy.as_deref()) == Some("blue-green");
-    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes, healthcheck, automatic_rollback: config.deploy.and_then(|d| d.rollback).is_some(), blue_green })
+    Ok(Deployment { name: config.app.name, image: config.app.image, port: config.app.port, memory, cpu, route: config.route.and_then(|r| r.domain).map(|domain| domain.to_ascii_lowercase()), environment: config.app.environment, volumes: config.app.volumes, healthcheck, watch_interval_ms, automatic_rollback: config.deploy.and_then(|d| d.rollback).is_some(), blue_green })
 }
 
 fn invalid(field: &str, expected: &str) -> ConfigError {
@@ -358,10 +362,15 @@ fn validate_domain(domain: &str) -> Result<(), ConfigError> {
 
 // Convert decimal durations exactly to whole milliseconds without floating-point rounding.
 fn health_duration(value: &str, field: &str, max: u64) -> Result<u64, ConfigError> {
-    let error = || invalid(field, "must be a positive whole number of milliseconds within the allowed limit, using ms, s, or m");
+    let error = || invalid(field, "must be a positive whole number of milliseconds within the allowed limit");
     let split = value.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(value.len());
     let (number, unit) = value.split_at(split);
-    let multiplier = match unit { "ms" => 1u64, "s" => 1_000, "m" => 60_000, _ => return Err(error()) };
+    let multiplier = match unit {
+        "ms" => 1u64, "s" => 1_000, "m" => 60_000,
+        "h" if field == "watch.interval" => 3_600_000,
+        "d" if field == "watch.interval" => 86_400_000,
+        _ => return Err(error()),
+    };
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
     if (whole.is_empty() && fraction.is_empty())
         || !whole.bytes().all(|b| b.is_ascii_digit())
@@ -501,7 +510,14 @@ impl Config {
             if r.tls.as_deref() != Some("automatic") { return Err(invalid("route.tls", "must be automatic")); }
         }
         if let Some(w) = &self.watch {
-            if let Some(v) = &w.interval { duration(v, "watch.interval")?; }
+            if let Some(v) = &w.interval {
+                if health_duration(v, "watch.interval", u64::MAX)? < 1_000 {
+                    return Err(invalid("watch.interval", "must be at least 1 second"));
+                }
+                if self.app.healthcheck.is_none() {
+                    return Err(invalid("app.healthcheck", "is required when watch.interval is set"));
+                }
+            }
             if let Some(a) = &w.alerts {
                 if let Some(v) = &a.cpu { percent(v, "watch.alerts.cpu")?; }
                 if let Some(v) = &a.memory { percent(v, "watch.alerts.memory")?; }
@@ -655,8 +671,31 @@ mod tests {
     }
     const MINIMAL: &str = "version: 1\napp:\n  name: app\n  image: example/app:latest\n  port: 3000\n";
     #[test]
+    fn watch_requires_healthcheck_and_converts_exact_durations() {
+        let app = "version: 1\napp: {name: app, image: image, port: 1, healthcheck: {}}\n";
+        assert_eq!(deployment_from_str(MINIMAL).unwrap().watch_interval_ms, None);
+        assert_eq!(deployment_from_str(&format!("{MINIMAL}watch: {{alerts: {{cpu: 90%}}}}\n")).unwrap().watch_interval_ms, None);
+        for (interval, expected) in [("1s", 1000), ("1000ms", 1000), (".5m", 30000), ("1h", 3600000), ("1d", 86400000)] {
+            let text = format!("{app}watch: {{interval: {interval}}}\n");
+            assert_eq!(deployment_from_str(&text).unwrap().watch_interval_ms, Some(expected));
+            assert!(validate(&text).is_ok());
+        }
+        for interval in ["999ms", "0s", "1.0001s", "18446744073709551616ms", "1x"] {
+            let text = format!("{app}watch: {{interval: {interval}}}\n");
+            assert!(deployment_from_str(&text).is_err(), "{interval}");
+            assert!(validate(&text).is_err(), "{interval}");
+        }
+        let missing = format!("{MINIMAL}watch: {{interval: 1s}}\n");
+        assert!(deployment_from_str(&missing).is_err());
+        assert!(validate(&missing).is_err());
+        let mut old = serde_yaml::to_value(deployment_from_str(MINIMAL).unwrap()).unwrap();
+        old.as_mapping_mut().unwrap().remove(&serde_yaml::Value::String("watch_interval_ms".into()));
+        assert_eq!(serde_yaml::from_value::<Deployment>(old).unwrap().watch_interval_ms, None);
+    }
+
+    #[test]
     fn deployment_rejects_unsupported_sections_even_when_empty_or_null() {
-        for section in ["watch", "vault", "stress", "logs"] {
+        for section in ["vault", "stress", "logs"] {
             for value in ["{}", "null"] {
                 assert!(deployment_from_str(&format!("{MINIMAL}{section}: {value}\n")).is_err(), "{section}: {value}");
             }

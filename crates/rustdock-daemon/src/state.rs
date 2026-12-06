@@ -20,6 +20,9 @@ pub(crate) struct App {
     pub pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutover: Option<Cutover>,
+    /// An active or rollback container might carry watch settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_known: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

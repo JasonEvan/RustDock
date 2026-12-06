@@ -93,15 +93,11 @@ app:
 # deploy:
 #   rollback: automatic
 
-# Fitur berikut belum didukung saat deployment.
-
-# Interval pemantauan dan ambang alert penggunaan CPU dan memory.
+# Pemantauan HTTP berkala memerlukan app.healthcheck; interval minimal 1 detik.
 # watch:
 #   interval: 5s
-#   alerts:
-#     cpu: 90%
-#     memory: 85%
 
+# Fitur berikut belum didukung saat deployment.
 # Jadwal vault dalam format cron lima field dan jumlah retensi.
 # Contoh ini berjalan setiap hari pukul 02.00 dan menyimpan 7 salinan.
 # vault:

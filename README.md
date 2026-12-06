@@ -94,7 +94,7 @@ Saat deployment berjalan, CLI menampilkan tahapan dan progres pull Docker secara
 
 Strategi default `replace` menyebabkan downtime. Container sebelumnya disimpan untuk rollback; jika deployment baru gagal, aplikasi dapat tetap offline sampai dipulihkan. Status running tidak menjamin aplikasi siap menerima trafik.
 
-Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti watch, vault, stress, dan logs.
+Docker menyimpan identitas dan status container yang dikelola RustDock; `rustdock ps` membaca status aktual, termasuk container yang berhenti. Deployment menolak fitur yang belum didukung seperti vault, stress, dan logs.
 
 ## Blue-green deployment
 
@@ -159,6 +159,21 @@ Daemon memeriksa path di port loopback yang dipublikasikan Docker; hanya respons
 Nilai di atas adalah default. Interval dan timeout harus positif; interval maksimal 60 detik, timeout maksimal 5 detik, dan retries 1–60. Total batas timeout probe dan jeda adalah `retries × timeout + (retries - 1) × interval`, tidak lebih dari 300 detik; waktu pemeriksaan Docker tidak termasuk dalam perhitungan tersebut.
 
 `rustdock ps` menampilkan kolom health: `starting` selama deploy menunggu, `healthy` atau `unhealthy` dari probe terbaru, `stopped` jika container berhenti, dan `not configured` tanpa health check. Hasil probe bukan jaminan aplikasi akan tetap sehat setelah pemeriksaan.
+
+### Monitoring berkala
+
+Tambahkan bagian ini di tingkat teratas `rustdock.yaml` untuk aplikasi yang memiliki `app.healthcheck`, lalu deploy:
+
+```yaml
+watch:
+  interval: 15s
+```
+
+`watch.interval` minimal `1s` dan dihitung setelah probe sebelumnya selesai. Watch memakai path dan timeout health check; interval dan jumlah percobaan di `app.healthcheck` tetap hanya mengatur pengecekan kesiapan saat deploy. Tanpa `watch.interval`, daemon tidak melakukan polling HTTP untuk aplikasi tersebut.
+
+`rustdock ps` menampilkan hasil watch terakhir dan umurnya di `LAST CHECK`, tanpa memicu probe tambahan. `pending` berarti belum ada hasil untuk target aktif yang bisa diverifikasi. Probe tidak diarahkan ke kandidat blue-green atau container rollback yang berhenti. Watch mengikuti versi aktif setelah cutover, rollback, atau restart daemon. Hasil probe tidak disimpan ke disk.
+
+Log daemon mencatat perubahan `healthy` ↔ `unhealthy`, bukan setiap probe. Watch memeriksa HTTP langsung di port loopback aplikasi, bukan DNS, TLS, atau traffic lewat Caddy. Fitur ini tidak melakukan restart, rollback, atau mengirim notifikasi otomatis. `watch.alerts` boleh ada di konfigurasi, tetapi belum dijalankan.
 
 ## Environment dan volume aplikasi
 

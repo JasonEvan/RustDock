@@ -84,6 +84,9 @@ fn init_creates_valid_file_without_overwriting() {
     assert_eq!(healthcheck.interval_ms, 2_000);
     assert_eq!(healthcheck.timeout_ms, 1_000);
     assert_eq!(healthcheck.retries, 15);
+    let with_watch = with_healthcheck.replace("# watch:\n#   interval: 5s", "watch:\n  interval: 5s");
+    assert_ne!(with_watch, with_healthcheck);
+    assert_eq!(rustdock_config::deployment_from_str(&with_watch).unwrap().watch_interval_ms, Some(5000));
     assert!(template.contains("#   domain: api.example.com\n#   tls: automatic"));
     let with_route = template.replace("# route:\n#   domain: api.example.com\n#   tls: automatic", "route:\n  domain: api.example.com\n  tls: automatic");
     fs::write(&path, &with_route).unwrap();
