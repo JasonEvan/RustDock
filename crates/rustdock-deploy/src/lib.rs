@@ -13,7 +13,6 @@ use std::sync::mpsc;
 use std::thread;
 
 pub mod blue_green;
-pub mod caddy;
 
 type Result<T, E = Box<dyn Error + Send + Sync>> = std::result::Result<T, E>;
 

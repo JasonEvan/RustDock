@@ -42,7 +42,7 @@ Hanya jika verifikasi melaporkan `OK`, lanjutkan dengan `tar -xzf "$archive"` da
 
 ### Setup VPS setelah instalasi
 
-Pasang Docker Engine dan Docker CLI secara terpisah, lalu pastikan `docker info` berhasil dari user yang akan menjalankan RustDock. Akses Docker memberikan hak tinggi terhadap host. Jalankan `rustdock daemon start` dan `rustdock daemon status`. Jika memakai HTTPS melalui domain atau blue-green, lihat [routing HTTPS](#routing-https-dengan-caddy).
+Pasang Docker Engine dan Docker CLI secara terpisah, lalu pastikan `docker info` berhasil dari user yang akan menjalankan RustDock. Akses Docker memberikan hak tinggi terhadap host. Jalankan `rustdock daemon start` dan `rustdock daemon status`. Jika memakai HTTPS melalui domain atau blue-green, ikuti [setup Caddy](#routing-https-dengan-caddy).
 
 Installer tidak memasang Docker, Caddy, atau service systemd, dan tidak mengubah firewall. Instalasi binary saja tidak memulihkan aplikasi setelah VPS reboot.
 
@@ -195,21 +195,7 @@ Jangan commit `.env` berisi rahasia; tambahkan `.env` ke `.gitignore` repository
 
 ## Routing HTTPS dengan Caddy
 
-Di Linux, RustDock menyiapkan instance Caddy khusus secara otomatis saat deploy membutuhkan routing. Tambahkan route pada `rustdock.yaml`, lalu jalankan `rustdock deploy`:
-
-```yaml
-route:
-  domain: api.example.com
-  tls: automatic
-```
-
-RustDock menggunakan Docker untuk menjalankan `rustdock_caddy` dengan akses ke port aplikasi di loopback host. Image `caddy:2-alpine` hanya di-pull jika belum tersedia. Deploy tanpa route tidak membuat container Caddy. Container Caddy dipakai ulang, dan data TLS tersimpan di subdirektori `caddy/` di dalam direktori state RustDock. Jangan mengekspos admin socket atau menghapus direktori tersebut jika masih membutuhkan sertifikatnya.
-
-Port 80 dan 443 harus bisa dipakai Caddy. RustDock tidak akan menghentikan web server atau mengambil alih container lain jika ada konflik. Periksa `docker logs --tail 50 rustdock_caddy` jika Caddy kelolaan RustDock gagal start. Menjalankan proxy otomatis memerlukan Docker Engine lokal dengan dukungan host networking Linux. Fitur ini tidak memasang service systemd dan tidak menjamin pemulihan aplikasi setelah reboot VPS.
-
-### Caddy manual
-
-Untuk platform lain atau jika ingin mengelola Caddy sendiri, gunakan instance khusus RustDock, bukan instance yang sudah melayani konfigurasi lain. Instal Caddy secara terpisah dan jalankan sebagai user yang sama dengan daemon RustDock. Siapkan direktori state privat dan konfigurasi bootstrap JSON:
+Routing memerlukan **instance Caddy khusus RustDock** di host, bukan instance yang sedang melayani konfigurasi lain. Instal Caddy secara terpisah dan jalankan sebagai user yang sama dengan daemon RustDock. Siapkan direktori state privat dan konfigurasi bootstrap JSON:
 
 ```sh
 mkdir -p "$HOME/.local/share/rustdock"
@@ -222,6 +208,13 @@ Contoh tersebut menjalankan Caddy di foreground. Untuk penggunaan permanen, admi
 
 Admin API pada Unix socket dapat mengubah seluruh konfigurasi Caddy. Direktori dan socket harus privat; jangan mengeksposnya ke jaringan. RustDock menyimpan state dan data Caddy di `$HOME/.local/share/rustdock`. `RUSTDOCK_STATE_DIR` dapat memilih direktori state absolut lain, dan `RUSTDOCK_CADDY_ADMIN_SOCKET` memilih path socket absolut lain; parent socket harus privat dan dimiliki user yang sama. Gunakan environment yang sama saat menjalankan daemon dan menyiapkan Caddy. Backup direktori state secara aman karena berisi private key sertifikat.
 
+Tambahkan route pada `rustdock.yaml`:
+
+```yaml
+route:
+  domain: api.example.com
+  tls: automatic
+```
 
 DNS domain harus mengarah ke VPS, port 80 dan 443 TCP harus tersedia dan dapat diakses, serta Caddy harus dapat mengakses CA. Jika ada record IPv6, pastikan juga dapat dijangkau. Domain wildcard belum didukung. Periksa konfigurasi melalui `rustdock route status <app>`. Route diterima Caddy **tidak menjamin sertifikat sudah diterbitkan atau HTTPS sudah dapat diakses**; periksa log Caddy untuk masalah DNS, firewall, atau sertifikat.
 
