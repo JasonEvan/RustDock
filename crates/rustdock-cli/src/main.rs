@@ -1,12 +1,13 @@
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 
 const HELP: &str = "\
 RustDock — platform deployment aplikasi
 
 Penggunaan:
+  rustdock                     Buka dashboard di terminal interaktif
   rustdock <PERINTAH> [OPSI]
 
 Perintah:
@@ -14,6 +15,7 @@ Perintah:
   config validate      Validasi konfigurasi [--file PATH]
   deploy               Deploy aplikasi [--file PATH] [--env-file PATH]
   rollback <app>       Kembalikan deployment aplikasi sebelumnya [--runtime-dir PATH]
+  ui                   Buka dashboard hanya-baca [--runtime-dir PATH]
   ps                   Tampilkan status aplikasi dan HEALTH
   logs <app>           Tampilkan log aplikasi [--follow] [--tail N]
   restart <app>        Mulai ulang aplikasi
@@ -30,8 +32,8 @@ Opsi:
   --runtime-dir PATH   Pilih direktori runtime daemon
 
 Catatan:
-  --runtime-dir berlaku untuk daemon, deploy, rollback, ps, logs, restart,
-  stop, remove, dan route status. Gunakan direktori yang sama dengan daemon.
+  --runtime-dir berlaku untuk ui, daemon, deploy, rollback, ps, logs,
+  restart, stop, remove, dan route status. Gunakan direktori yang sama.
   logs menampilkan 100 baris terakhir secara default.
   deploy membaca .env di direktori konfigurasi jika tersedia; --env-file
   memilih file lain relatif terhadap direktori kerja.
@@ -117,6 +119,16 @@ app:
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [] if interactive_terminal() => rustdock_tui::run(None)?,
+        [] => print!("{HELP}"),
+        [command, help] if command == "ui" && (help == "--help" || help == "-h") => print!("{HELP}"),
+        [command, options @ ..] if command == "ui" => {
+            let (runtime_dir, _) = daemon_options(options, false)?;
+            if !interactive_terminal() {
+                return Err("rustdock ui memerlukan terminal interaktif. Gunakan rustdock ps untuk output teks.".into());
+            }
+            rustdock_tui::run(runtime_dir)?;
+        }
         [arg] if arg == "--help" || arg == "-h" => print!("{HELP}"),
         [arg] if arg == "--version" || arg == "-V" => {
             println!("rustdock {}", env!("CARGO_PKG_VERSION"));
@@ -228,6 +240,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("Perintah atau argumen tidak dikenal. Gunakan rustdock --help.".into()),
     }
     Ok(())
+}
+
+fn interactive_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_some_and(|term| !term.is_empty() && term != "dumb")
 }
 
 fn deployment_options(

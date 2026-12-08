@@ -4,3 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+crossterm = { version = "0.28", default-features = false, features = ["events"] }
+rustdock-daemon = { path = "../rustdock-daemon" }
+signal-hook = "0.3"
+unicode-width = "0.2"

@@ -4,7 +4,7 @@ mod blue_green;
 mod state;
 mod watch;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, OsStr};
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
@@ -29,6 +29,8 @@ const VERSION: u8 = 1;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const DEPLOY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const DASHBOARD_TIMEOUT: Duration = Duration::from_secs(3);
+const DASHBOARD_LOG_LIMIT: usize = 256 * 1024;
 const MAX_CLIENTS: usize = 64;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -46,6 +48,7 @@ enum Operation {
     Deploy { yaml: String, dotenv: BTreeMap<String, String> },
     Rollback { name: String },
     List,
+    Dashboard,
     Lifecycle { action: String, name: String },
     RouteStatus { name: String },
     Logs { name: String, tail: u64, follow: bool },
@@ -56,6 +59,17 @@ enum Operation {
 struct Response {
     version: u8,
     result: Result<String, String>,
+}
+
+/// A read-only view of one managed application.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DashboardRow {
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub activity: Option<String>,
+    pub health: String,
+    pub last_check_seconds: Option<u64>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -508,9 +522,7 @@ fn resolve_watch() -> Result<Vec<watch::Target>, String> {
     }).collect())
 }
 
-fn list_with_health(starting: &Starting, monitor: &watch::Monitor) -> Result<String, String> {
-    use std::fmt::Write as _;
-
+fn dashboard_rows(starting: &Starting, monitor: &watch::Monitor, probe: bool) -> Result<Vec<(DashboardRow, String)>, String> {
     let journal = state::snapshot().map_err(|e| e.to_string())?;
     let containers = rustdock_deploy::list_selected(&selected_targets(&journal)).map_err(|e| e.to_string())?;
     let active = starting.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -518,10 +530,12 @@ fn list_with_health(starting: &Starting, monitor: &watch::Monitor) -> Result<Str
         container.watch_interval_ms.is_none() && container.running && container.healthcheck.is_some()
             && active.get(&container.name) != Some(&Activity::Starting)
     };
-    let health: Vec<_> = containers.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let health: Vec<_> = if probe {
+        containers.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect()
+    } else { Vec::new() };
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
-        for _ in 0..containers.iter().filter(|container| on_demand(container)).count().min(8) {
+        for _ in 0..if probe { containers.iter().filter(|container| on_demand(container)).count().min(8) } else { 0 } {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(container) = containers.get(index) else { break; };
@@ -532,11 +546,11 @@ fn list_with_health(starting: &Starting, monitor: &watch::Monitor) -> Result<Str
             });
         }
     });
-    let mut output = String::from("NAME\tIMAGE\tSTATUS\tHEALTH\tPORTS\tLAST CHECK\n");
-    for (container, healthy) in containers.iter().zip(health) {
+    let mut rows = Vec::with_capacity(containers.len());
+    for (index, container) in containers.into_iter().enumerate() {
         let app = journal.get(&container.name);
         let reading = if container.watch_interval_ms.is_some() {
-            app.and_then(|app| watch_port(app, container))
+            app.and_then(|app| watch_port(app, &container))
                 .and_then(|port| monitor.reading(&container.name, &container.id, port))
         } else { None };
         let health = if active.get(&container.name) == Some(&Activity::Starting) {
@@ -547,17 +561,35 @@ fn list_with_health(starting: &Starting, monitor: &watch::Monitor) -> Result<Str
             reading.as_ref().map_or("pending", |reading| reading.status)
         } else if container.healthcheck.is_none() {
             "not configured"
-        } else if healthy.into_inner() { "healthy" } else { "unhealthy" };
+        } else if !probe { "not monitored" } else if health[index].load(Ordering::Relaxed) { "healthy" } else { "unhealthy" };
         let activity = match app.and_then(|app| app.cutover.as_ref()).map(|tx| tx.phase) {
-            Some(state::CutoverPhase::Committed) => " (last verified target; cleanup pending)",
-            Some(state::CutoverPhase::Switching) => " (cutover pending; route not confirmed)",
-            _ if active.get(&container.name) == Some(&Activity::Candidate) => " (candidate testing)",
-            _ if app.is_some_and(|app| app.cutover.is_some()) => " (candidate interrupted)",
-            _ => "",
+            Some(state::CutoverPhase::Committed) => Some("last verified target; cleanup pending"),
+            Some(state::CutoverPhase::Switching) => Some("cutover pending; route not confirmed"),
+            _ if active.get(&container.name) == Some(&Activity::Candidate) => Some("candidate testing"),
+            _ if app.is_some_and(|app| app.cutover.is_some()) => Some("candidate interrupted"),
+            _ => None,
         };
-        write!(output, "rustdock-{}\t{}\t{}{}\t{}\t{}\t", container.name, container.image, container.status, activity, health, container.ports).unwrap();
-        match reading {
-            Some(reading) => writeln!(output, "{}s ago", reading.age.as_secs()).unwrap(),
+        rows.push((DashboardRow {
+            name: container.name,
+            image: container.image,
+            status: container.status,
+            activity: activity.map(str::to_owned),
+            health: health.to_owned(),
+            last_check_seconds: reading.map(|reading| reading.age.as_secs()),
+        }, container.ports));
+    }
+    Ok(rows)
+}
+
+fn list_with_health(starting: &Starting, monitor: &watch::Monitor) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mut output = String::from("NAME\tIMAGE\tSTATUS\tHEALTH\tPORTS\tLAST CHECK\n");
+    for (row, ports) in dashboard_rows(starting, monitor, true)? {
+        write!(output, "rustdock-{}\t{}\t{}", row.name, row.image, row.status).unwrap();
+        if let Some(activity) = row.activity { write!(output, " ({activity})").unwrap(); }
+        write!(output, "\t{}\t{}\t", row.health, ports).unwrap();
+        match row.last_check_seconds {
+            Some(age) => writeln!(output, "{age}s ago").unwrap(),
             None => output.push_str("-\n"),
         }
     }
@@ -779,6 +811,8 @@ fn handle_client(mut stream: UnixStream, signal: RawFd, mut shutdown: UnixStream
             Operation::Status => Ok(String::new()),
             Operation::Stop => Ok(String::new()),
             Operation::List => list_with_health(starting, monitor),
+            Operation::Dashboard => dashboard_rows(starting, monitor, false)
+                .and_then(|rows| serde_json::to_string(&rows.into_iter().map(|(row, _)| row).collect::<Vec<_>>()).map_err(|e| e.to_string())),
             Operation::Lifecycle { action, name } => {
                 let mut guard = deployment.lock().unwrap_or_else(|e| e.into_inner());
                 if session_cancelled(stream.as_raw_fd(), signal) {
@@ -1304,6 +1338,58 @@ pub fn list(runtime_dir: Option<&Path>) -> Result<String, Box<dyn std::error::Er
     request(runtime_dir, Operation::List, DEPLOY_TIMEOUT, None)
 }
 
+/// Return the current dashboard state without initiating health probes.
+pub fn dashboard_snapshot(runtime_dir: Option<&Path>) -> Result<Vec<DashboardRow>, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + DASHBOARD_TIMEOUT;
+    let runtime = Runtime::open(runtime_dir, false)?;
+    if runtime.socket_stat()?.is_none() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "daemon socket not found").into());
+    }
+    let mut stream = connect(&runtime.path.join(SOCKET), deadline).map_err(|e| context("connecting to daemon", e))?;
+    send_json(&mut stream, &Request { version: VERSION, operation: Operation::Dashboard }, None, deadline)
+        .map_err(|e| context("sending daemon request", e))?;
+    let json = read_response(&mut stream, deadline, None)?;
+    Ok(serde_json::from_str(&json)?)
+}
+
+/// Read up to the newest 100 log lines, bounded to 256 KiB.
+pub fn dashboard_logs(runtime_dir: Option<&Path>, name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    rustdock_config::validate_app_name(name)?;
+    let deadline = Instant::now() + DASHBOARD_TIMEOUT;
+    let runtime = Runtime::open(runtime_dir, false)?;
+    if runtime.socket_stat()?.is_none() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "daemon socket not found").into());
+    }
+    let mut stream = connect(&runtime.path.join(SOCKET), deadline).map_err(|e| context("connecting to daemon", e))?;
+    send_json(&mut stream, &Request { version: VERSION, operation: Operation::Logs { name: name.to_owned(), tail: 100, follow: false } }, None, deadline)
+        .map_err(|e| context("sending daemon request", e))?;
+    let mut bytes = VecDeque::new();
+    read_logs_until(&mut stream, &mut |chunk| {
+        retain_log_bytes(&mut bytes, chunk);
+        true
+    }, Some(deadline))?;
+    let mut bytes: Vec<u8> = bytes.into();
+    let end = bytes.len().saturating_sub(usize::from(bytes.last() == Some(&b'\n')));
+    if let Some(start) = bytes[..end].iter().rposition(|&b| b == b'\n') {
+        let mut remaining = 99;
+        let mut boundary = Some(start);
+        while remaining > 0 {
+            boundary = boundary.and_then(|index| bytes[..index].iter().rposition(|&b| b == b'\n'));
+            if boundary.is_none() { break; }
+            remaining -= 1;
+        }
+        if let Some(index) = boundary { bytes.drain(..=index); }
+    }
+    Ok(bytes)
+}
+
+fn retain_log_bytes(bytes: &mut VecDeque<u8>, chunk: &[u8]) {
+    let chunk = &chunk[chunk.len().saturating_sub(DASHBOARD_LOG_LIMIT)..];
+    let excess = (bytes.len() + chunk.len()).saturating_sub(DASHBOARD_LOG_LIMIT);
+    bytes.drain(..excess);
+    bytes.extend(chunk);
+}
+
 /// Apply a lifecycle operation to a managed application.
 pub fn lifecycle(runtime: Option<&Path>, action: &str, name: &str) -> Result<String, Box<dyn std::error::Error>> {
     rustdock_config::validate_app_name(name)?;
@@ -1331,9 +1417,16 @@ pub fn logs(runtime: Option<&Path>, name: &str, tail: u64, follow: bool, progres
 }
 
 fn read_logs(stream: &mut UnixStream, progress: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), Box<dyn std::error::Error>> {
+    read_logs_until(stream, progress, None)
+}
+
+fn read_logs_until(stream: &mut UnixStream, progress: &mut dyn FnMut(&[u8]) -> bool, deadline: Option<Instant>) -> Result<(), Box<dyn std::error::Error>> {
     let mut pending = Vec::new();
     loop {
-        let frame = read_frame_until(stream, &mut pending, None, None)
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "daemon log request timed out").into());
+        }
+        let frame = read_frame_until(stream, &mut pending, None, deadline)
             .map_err(|e| context("reading daemon logs", e))?;
         let response: LogResponse = serde_json::from_slice(&frame)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1359,6 +1452,28 @@ fn read_logs(stream: &mut UnixStream, progress: &mut dyn FnMut(&[u8]) -> bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dashboard_log_buffer_keeps_newest_bytes_across_chunks_and_giant_lines() {
+        let mut buffer = VecDeque::new();
+        retain_log_bytes(&mut buffer, &vec![b'a'; DASHBOARD_LOG_LIMIT]);
+        retain_log_bytes(&mut buffer, b"newest\n");
+        assert_eq!(buffer.len(), DASHBOARD_LOG_LIMIT);
+        assert_eq!(buffer.iter().rev().take(7).copied().collect::<Vec<_>>(), b"\ntsewen");
+        let giant = vec![b'z'; DASHBOARD_LOG_LIMIT + 17];
+        retain_log_bytes(&mut buffer, &giant);
+        assert_eq!(buffer.len(), DASHBOARD_LOG_LIMIT);
+        assert!(buffer.iter().all(|&byte| byte == b'z'));
+    }
+
+    #[test]
+    fn dashboard_log_deadline_is_absolute_even_with_buffered_events() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.set_nonblocking(true).unwrap();
+        server.write_all(b"{\"version\":1,\"bytes\":[42]}\n").unwrap();
+        let error = read_logs_until(&mut client, &mut |_| true, Some(Instant::now())).unwrap_err();
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
+    }
+
     #[test]
     fn starting_state_is_scoped_to_each_deployment() {
         let starting = Starting::default();

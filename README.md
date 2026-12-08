@@ -73,6 +73,17 @@ Format versi 1 mewajibkan `version`, serta `app.name`, `app.image`, dan `app.por
 - Durasi menggunakan angka positif dan unit `ms`, `s`, `m`, `h`, atau `d`. Persentase menggunakan angka 0–100 diikuti `%`.
 - `vault.schedule`: cron numerik lima field, mendukung wildcard, daftar, rentang, dan langkah pada wildcard atau rentang. `vault.retention`: bilangan bulat positif.
 
+## Dashboard terminal
+
+Ketik `rustdock` di terminal interaktif atau gunakan `rustdock ui --runtime-dir PATH` jika daemon memakai direktori runtime khusus. Dashboard hanya-baca; jika daemon belum aktif, jalankan `rustdock daemon start` di shell, lalu tekan `r` untuk mencoba lagi. Di pipe atau CI, `rustdock` tanpa argumen menampilkan bantuan.
+
+- `↑` / `↓` atau `j` / `k`: pilih aplikasi.
+- `l`: lihat 100 baris terakhir log, dibatasi 256 KiB. `Esc` kembali; `rustdock logs <app> --follow` tetap dipakai untuk live tail.
+- `r`: perbarui layar aktif. Daftar juga diperbarui setiap 10 detik saat dibuka.
+- `q` atau `Ctrl+C`: keluar ke shell.
+
+Kolom health memakai hasil watch yang sudah ada. Dashboard tidak melakukan health check baru dan tidak mengubah container. Gunakan subcommand CLI untuk deploy, rollback, atau tindakan lifecycle.
+
 ## Deployment Docker
 
 Instal dan jalankan Docker Engine dan Docker CLI pada host daemon. User yang menjalankan daemon harus mempunyai akses ke Docker; akses ini memberi hak istimewa besar terhadap host. Autentikasi registry mengikuti konfigurasi Docker user tersebut.

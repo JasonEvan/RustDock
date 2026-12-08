@@ -62,6 +62,24 @@ fn help_and_version() {
 }
 
 #[test]
+fn dashboard_is_not_started_when_output_is_redirected() {
+    let dir = TestDir::new();
+    let bare = dir.run(&[]);
+    assert_success(&bare);
+    assert_eq!(bare.stdout, dir.run(&["--help"]).stdout);
+    assert!(!bare.stdout.contains(&0x1b));
+
+    let explicit = dir.run(&["ui"]);
+    assert_error(&explicit);
+    assert!(String::from_utf8_lossy(&explicit.stderr).contains("terminal interaktif"));
+    assert!(explicit.stdout.is_empty());
+
+    let missing_path = dir.run(&["ui", "--runtime-dir"]);
+    assert_error(&missing_path);
+    assert!(String::from_utf8_lossy(&missing_path.stderr).contains("--runtime-dir memerlukan PATH"));
+}
+
+#[test]
 fn init_creates_valid_file_without_overwriting() {
     let dir = TestDir::new();
     assert_success(&dir.run(&["init"]));
